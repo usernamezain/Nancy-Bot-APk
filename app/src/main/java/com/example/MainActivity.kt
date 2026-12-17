@@ -342,7 +342,13 @@ fun BotEngineApp(
                                 onOpenStorage = openStorageReview,
                                 onOpenEnvEditor = openEnvEditor,
                                 onOpenConsole = { navigateTo(ROUTE_CONSOLE) },
-                                onDismissCrashLog = viewModel::dismissCrashLog
+                                onDismissCrashLog = viewModel::dismissCrashLog,
+                                onUpdateUrlChange = viewModel::updateApkUrlInput,
+                                onCheckUpdates = { viewModel.checkAppUpdates(silent = false) },
+                                onAutoUpdate = viewModel::startAutoUpdate,
+                                onInstallDownloadedApk = viewModel::installDownloadedApk,
+                                onRefreshInstallPermission = viewModel::refreshInstallPermissionState,
+                                onConsumeInstallPermissionPrompt = viewModel::consumeInstallPermissionPrompt
                             )
                         }
                         composable(ROUTE_TOGGLES) {

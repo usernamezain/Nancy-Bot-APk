@@ -475,5 +475,97 @@ class VaultAndPluginArchitectureTest {
             runCatching { server.close() }
         }
     }
+
+    @Test
+    fun `update manager compares versions streams progress and validates apk headers`() {
+        assertEquals(listOf(1, 2, 3), com.example.service.UpdateManager.parseSemVerParts("v1.2.3+5"))
+        assertEquals(emptyList<Int>(), com.example.service.UpdateManager.parseSemVerParts("latest"))
+        assertEquals(5L, com.example.service.UpdateManager.extractRemoteVersionCode("v1.2.3+5", ""))
+        assertEquals(12L, com.example.service.UpdateManager.extractRemoteVersionCode("v1.2.0", "versionCode: 12"))
+
+        // Semantic upgrade & explicit versionCode upgrade
+        assertTrue(
+            com.example.service.UpdateManager.evaluateUpdateAvailability(
+                remoteTag = "v1.1.0",
+                remoteVersionCode = null,
+                remoteTimestampMs = null,
+                localVersionName = "1.0",
+                localVersionCode = 1L,
+                localLastUpdateTimeMs = 1_000_000L
+            )
+        )
+        assertFalse(
+            com.example.service.UpdateManager.evaluateUpdateAvailability(
+                remoteTag = "v1.0.0",
+                remoteVersionCode = 1L,
+                remoteTimestampMs = null,
+                localVersionName = "1.0",
+                localVersionCode = 1L,
+                localLastUpdateTimeMs = 1_000_000L
+            )
+        )
+        assertTrue(
+            com.example.service.UpdateManager.evaluateUpdateAvailability(
+                remoteTag = "v1.0.0+2",
+                remoteVersionCode = 2L,
+                remoteTimestampMs = null,
+                localVersionName = "1.0",
+                localVersionCode = 1L,
+                localLastUpdateTimeMs = 1_000_000L
+            )
+        )
+        // Rolling 'latest' tag uses timestamp newer than local lastUpdateTime + skew
+        assertTrue(
+            com.example.service.UpdateManager.evaluateUpdateAvailability(
+                remoteTag = "latest",
+                remoteVersionCode = null,
+                remoteTimestampMs = 2_000_000L,
+                localVersionName = "1.0",
+                localVersionCode = 1L,
+                localLastUpdateTimeMs = 1_000_000L
+            )
+        )
+        assertFalse(
+            com.example.service.UpdateManager.evaluateUpdateAvailability(
+                remoteTag = "latest",
+                remoteVersionCode = null,
+                remoteTimestampMs = 1_050_000L,
+                localVersionName = "1.0",
+                localVersionCode = 1L,
+                localLastUpdateTimeMs = 1_000_000L
+            )
+        )
+
+        // APK magic header check + ProgressResponseBody streaming check
+        val sandbox = createTempDirectory("botengine-update-test").toFile()
+        try {
+            val badFile = File(sandbox, "not-an-apk.html").apply { writeText("<html>404</html>") }
+            assertFalse(com.example.service.UpdateManager.hasValidApkMagicHeader(badFile))
+
+            val apkFile = File(sandbox, "BotEngine-latest.apk").apply {
+                writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00))
+            }
+            assertTrue(com.example.service.UpdateManager.hasValidApkMagicHeader(apkFile))
+
+            val payload = ByteArray(1024) { 0x41 }
+            val rawBody = okhttp3.ResponseBody.create(null, payload)
+            var lastBytes = 0L
+            var lastTotal = 0L
+            val progressBody = com.example.service.ProgressResponseBody(rawBody) { read, total ->
+                lastBytes = read
+                lastTotal = total
+            }
+            val readAll = progressBody.bytes()
+            assertEquals(1024, readAll.size)
+            assertEquals(1024L, lastBytes)
+            assertEquals(1024L, lastTotal)
+        } finally {
+            sandbox.deleteRecursively()
+        }
+
+        val defaultState = com.example.model.AppUpdateState()
+        assertEquals(com.example.service.UpdateManager.DEFAULT_APK_DOWNLOAD_URL, defaultState.downloadUrlInput)
+    }
 }
+
 

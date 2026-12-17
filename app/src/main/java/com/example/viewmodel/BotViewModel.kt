@@ -6,6 +6,8 @@ import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.BotRepository
+import com.example.model.AppUpdateState
+import com.example.model.AppUpdateStatus
 import com.example.model.AutoSetupState
 import com.example.model.BotConfig
 import com.example.model.BotProfile
@@ -26,11 +28,13 @@ import com.example.service.BotServiceController
 import com.example.service.BotSetupManager
 import com.example.service.CrashLogger
 import com.example.service.EnvFileManager
+import com.example.service.InstallPermissionRequiredException
 import com.example.service.LocalBotServer
 import com.example.service.NodeBridge
 import com.example.service.NpmTarballInstaller
 import com.example.service.PluginStoreManager
 import com.example.service.TermuxBootstrapInstaller
+import com.example.service.UpdateManager
 import com.termux.terminal.TerminalSessionState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -92,7 +96,9 @@ data class BotUiState(
     val envError: String? = null,
     val actionFeedback: String? = null,
     val isBatteryExempt: Boolean = false,
-    val lastCrashLog: String? = null
+    val lastCrashLog: String? = null,
+    val appUpdateState: AppUpdateState = AppUpdateState(),
+    val pendingInstallPermissionPrompt: Boolean = false
 )
 
 class BotViewModel(application: Application) : AndroidViewModel(application) {
@@ -116,16 +122,23 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
     private val seenLogIds = HashSet<String>()
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
+    private var customUpdateUrlEdited: Boolean = false
+
     init {
         val recoveredCrash = CrashLogger.readLastCrashLog(application)
         val recoveredSetup = BotServiceController.recoverInterruptedSetup(application)
-        if (recoveredCrash != null || recoveredSetup != null) {
-            _uiState.update {
-                it.copy(
-                    lastCrashLog = recoveredCrash,
-                    autoSetupState = recoveredSetup ?: it.autoSetupState
+        val installedVersion = UpdateManager.readInstalledVersion(application)
+        val canInstall = UpdateManager.canRequestPackageInstalls(application)
+        _uiState.update {
+            it.copy(
+                lastCrashLog = recoveredCrash,
+                autoSetupState = recoveredSetup ?: it.autoSetupState,
+                appUpdateState = it.appUpdateState.copy(
+                    installedVersionName = installedVersion.versionName,
+                    installedVersionCode = installedVersion.versionCode,
+                    canInstallPackages = canInstall
                 )
-            }
+            )
         }
         BotServiceController.onAutoSetupLog = { level, tag, msg ->
             appendLocalLog(level, tag, msg)
@@ -137,6 +150,7 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
         observeAutoSetupState()
         observeServiceStartupError()
         observeTerminalSession()
+        checkAppUpdates(silent = true)
         viewModelScope.launch(Dispatchers.IO) {
             BotServiceController.ensureShellStarted(application)
         }
@@ -213,6 +227,277 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
         val pm = app.getSystemService(Application.POWER_SERVICE) as PowerManager
         val exempt = pm.isIgnoringBatteryOptimizations(app.packageName)
         _uiState.update { it.copy(isBatteryExempt = exempt) }
+    }
+
+    // ── Native In-App Auto Update Manager ─────────────────────────────────────
+
+    fun updateApkUrlInput(url: String) {
+        customUpdateUrlEdited = url.trim() != UpdateManager.DEFAULT_APK_DOWNLOAD_URL
+        _uiState.update {
+            it.copy(
+                appUpdateState = it.appUpdateState.copy(
+                    downloadUrlInput = url,
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun consumeInstallPermissionPrompt() {
+        _uiState.update { it.copy(pendingInstallPermissionPrompt = false) }
+    }
+
+    fun refreshInstallPermissionState() {
+        val app = getApplication<Application>()
+        val allowed = UpdateManager.canRequestPackageInstalls(app)
+        val current = _uiState.value.appUpdateState
+        _uiState.update {
+            it.copy(
+                appUpdateState = current.copy(
+                    canInstallPackages = allowed,
+                    errorMessage = if (allowed && current.status == AppUpdateStatus.AWAITING_PERMISSION) null else current.errorMessage
+                )
+            )
+        }
+        if (allowed && current.status == AppUpdateStatus.AWAITING_PERMISSION && !current.downloadedApkPath.isNullOrBlank()) {
+            installDownloadedApk()
+        }
+    }
+
+    fun checkAppUpdates(silent: Boolean = false) {
+        val app = getApplication<Application>()
+        val currentStatus = _uiState.value.appUpdateState.status
+        if (currentStatus == AppUpdateStatus.CHECKING || currentStatus == AppUpdateStatus.DOWNLOADING) {
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val local = UpdateManager.readInstalledVersion(app)
+            val canInstall = UpdateManager.canRequestPackageInstalls(app)
+            if (!silent) {
+                _uiState.update {
+                    it.copy(
+                        appUpdateState = it.appUpdateState.copy(
+                            status = AppUpdateStatus.CHECKING,
+                            installedVersionName = local.versionName,
+                            installedVersionCode = local.versionCode,
+                            canInstallPackages = canInstall,
+                            errorMessage = null
+                        )
+                    )
+                }
+            }
+            UpdateManager.checkForUpdates(app)
+                .onSuccess { remote ->
+                    _uiState.update { state ->
+                        val nextUrl = if (!customUpdateUrlEdited && remote.assetUrl.isNotBlank()) {
+                            remote.assetUrl
+                        } else {
+                            state.appUpdateState.downloadUrlInput
+                        }
+                        state.copy(
+                            appUpdateState = state.appUpdateState.copy(
+                                status = if (remote.updateAvailable) {
+                                    AppUpdateStatus.UPDATE_AVAILABLE
+                                } else {
+                                    AppUpdateStatus.UP_TO_DATE
+                                },
+                                installedVersionName = local.versionName,
+                                installedVersionCode = local.versionCode,
+                                remoteTag = remote.tagName,
+                                remoteReleaseName = remote.releaseName,
+                                remoteVersionCode = remote.parsedVersionCode,
+                                releaseNotes = remote.releaseNotes,
+                                releasePublishedAt = remote.publishedAt,
+                                remoteApkSizeBytes = remote.assetSizeBytes,
+                                downloadUrlInput = nextUrl,
+                                updateAvailable = remote.updateAvailable,
+                                canInstallPackages = canInstall,
+                                errorMessage = null
+                            )
+                        )
+                    }
+                    if (remote.updateAvailable) {
+                        appendLocalLog(
+                            LogLevel.INFO,
+                            "UPDATE",
+                            "New release available: ${remote.tagName} (${remote.releaseName})"
+                        )
+                        if (!silent) {
+                            showFeedback("New version available: ${remote.tagName}")
+                        }
+                    } else if (!silent) {
+                        showFeedback("BotEngine v${local.versionName} (${local.versionCode}) is up to date")
+                    }
+                }
+                .onFailure { err ->
+                    if (!silent) {
+                        val msg = err.message ?: "Failed to check GitHub Releases"
+                        _uiState.update {
+                            it.copy(
+                                appUpdateState = it.appUpdateState.copy(
+                                    status = AppUpdateStatus.ERROR,
+                                    errorMessage = msg
+                                )
+                            )
+                        }
+                        appendLocalLog(LogLevel.WARN, "UPDATE", msg)
+                    }
+                }
+        }
+    }
+
+    fun startAutoUpdate() {
+        val app = getApplication<Application>()
+        val cur = _uiState.value.appUpdateState
+        if (cur.status == AppUpdateStatus.DOWNLOADING) return
+        val targetUrl = cur.downloadUrlInput.trim()
+        if (targetUrl.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    appUpdateState = it.appUpdateState.copy(
+                        status = AppUpdateStatus.ERROR,
+                        errorMessage = "Enter a valid APK download URL."
+                    )
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            appendLocalLog(LogLevel.SETUP, "UPDATE", "Downloading APK from $targetUrl ...")
+            _uiState.update {
+                it.copy(
+                    appUpdateState = it.appUpdateState.copy(
+                        status = AppUpdateStatus.DOWNLOADING,
+                        downloadProgress = 0f,
+                        bytesDownloaded = 0L,
+                        totalBytes = it.appUpdateState.remoteApkSizeBytes,
+                        errorMessage = null
+                    )
+                )
+            }
+
+            UpdateManager.downloadApk(
+                context = app,
+                downloadUrl = targetUrl,
+                onProgress = { bytesRead, totalBytes, progress ->
+                    val resolvedTotal = if (totalBytes > 0L) totalBytes else _uiState.value.appUpdateState.remoteApkSizeBytes
+                    val resolvedFraction = if (resolvedTotal > 0L) {
+                        (bytesRead.toFloat() / resolvedTotal.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        progress
+                    }
+                    _uiState.update {
+                        it.copy(
+                            appUpdateState = it.appUpdateState.copy(
+                                status = AppUpdateStatus.DOWNLOADING,
+                                bytesDownloaded = bytesRead,
+                                totalBytes = resolvedTotal,
+                                downloadProgress = resolvedFraction
+                            )
+                        )
+                    }
+                }
+            ).onSuccess { apkFile ->
+                appendLocalLog(
+                    LogLevel.INFO,
+                    "UPDATE",
+                    "Downloaded ${BotSetupManager.formatBytes(apkFile.length())} to ${apkFile.absolutePath}"
+                )
+                _uiState.update {
+                    it.copy(
+                        appUpdateState = it.appUpdateState.copy(
+                            status = AppUpdateStatus.DOWNLOADED,
+                            downloadProgress = 1f,
+                            bytesDownloaded = apkFile.length(),
+                            totalBytes = apkFile.length(),
+                            downloadedApkPath = apkFile.absolutePath,
+                            canInstallPackages = UpdateManager.canRequestPackageInstalls(app),
+                            errorMessage = null
+                        )
+                    )
+                }
+                installDownloadedApk()
+            }.onFailure { err ->
+                val msg = err.message ?: "APK download failed"
+                appendLocalLog(LogLevel.ERROR, "UPDATE", msg)
+                _uiState.update {
+                    it.copy(
+                        appUpdateState = it.appUpdateState.copy(
+                            status = AppUpdateStatus.ERROR,
+                            errorMessage = msg
+                        )
+                    )
+                }
+                showFeedback(msg)
+            }
+        }
+    }
+
+    fun installDownloadedApk() {
+        val app = getApplication<Application>()
+        val path = _uiState.value.appUpdateState.downloadedApkPath
+        val apkFile = if (!path.isNullOrBlank()) {
+            java.io.File(path)
+        } else {
+            UpdateManager.resolveUpdateApkFile(app)
+        }
+
+        val canInstall = UpdateManager.canRequestPackageInstalls(app)
+        if (!canInstall) {
+            _uiState.update {
+                it.copy(
+                    appUpdateState = it.appUpdateState.copy(
+                        status = AppUpdateStatus.AWAITING_PERMISSION,
+                        canInstallPackages = false,
+                        downloadedApkPath = apkFile.absolutePath,
+                        errorMessage = "Grant 'Install unknown apps' permission in Settings, then return to BotEngine."
+                    ),
+                    pendingInstallPermissionPrompt = true
+                )
+            }
+            return
+        }
+
+        UpdateManager.launchPackageInstaller(app, apkFile)
+            .onSuccess {
+                appendLocalLog(LogLevel.INFO, "UPDATE", "Launched Android Package Installer for ${apkFile.name}")
+                _uiState.update {
+                    it.copy(
+                        appUpdateState = it.appUpdateState.copy(
+                            status = AppUpdateStatus.INSTALLING,
+                            canInstallPackages = true,
+                            errorMessage = null
+                        )
+                    )
+                }
+                showFeedback("Launching Android Package Installer...")
+            }
+            .onFailure { err ->
+                if (err is InstallPermissionRequiredException) {
+                    _uiState.update {
+                        it.copy(
+                            appUpdateState = it.appUpdateState.copy(
+                                status = AppUpdateStatus.AWAITING_PERMISSION,
+                                canInstallPackages = false,
+                                errorMessage = err.message
+                            ),
+                            pendingInstallPermissionPrompt = true
+                        )
+                    }
+                } else {
+                    val msg = err.message ?: "Unable to open Package Installer"
+                    _uiState.update {
+                        it.copy(
+                            appUpdateState = it.appUpdateState.copy(
+                                status = AppUpdateStatus.ERROR,
+                                errorMessage = msg
+                            )
+                        )
+                    }
+                    showFeedback(msg)
+                }
+            }
     }
 
     fun refreshStorageAndWorkspace() {

@@ -61,6 +61,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -82,9 +83,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.example.model.AppUpdateStatus
 import com.example.model.ExecutionMode
 import com.example.service.BotSetupManager
 import com.example.service.LocalBotServer
+import com.example.service.UpdateManager
 import com.example.ui.components.BentoCard
 import com.example.ui.components.BotSwitch
 import com.example.ui.components.ScreenHeader
@@ -131,6 +134,12 @@ fun DashboardScreen(
     onOpenEnvEditor: () -> Unit,
     onOpenConsole: () -> Unit,
     onDismissCrashLog: () -> Unit = {},
+    onUpdateUrlChange: (String) -> Unit = {},
+    onCheckUpdates: () -> Unit = {},
+    onAutoUpdate: () -> Unit = {},
+    onInstallDownloadedApk: () -> Unit = {},
+    onRefreshInstallPermission: () -> Unit = {},
+    onConsumeInstallPermissionPrompt: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -155,6 +164,34 @@ fun DashboardScreen(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         onBatteryRefresh()
+    }
+
+    val unknownAppsSettingsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        onRefreshInstallPermission()
+    }
+
+    val openUnknownAppsSettings: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                unknownAppsSettingsLauncher.launch(UpdateManager.buildUnknownAppSourcesIntent(context))
+            } catch (_: Exception) {
+                try {
+                    unknownAppsSettingsLauncher.launch(Intent(Settings.ACTION_SECURITY_SETTINGS))
+                } catch (_: Exception) {
+                }
+            }
+        } else {
+            onRefreshInstallPermission()
+        }
+    }
+
+    LaunchedEffect(state.pendingInstallPermissionPrompt) {
+        if (state.pendingInstallPermissionPrompt) {
+            onConsumeInstallPermissionPrompt()
+            openUnknownAppsSettings()
+        }
     }
 
     val handleEngineClick: () -> Unit = {
@@ -1204,10 +1241,327 @@ fun DashboardScreen(
                 }
             }
         }
+
+        // Native In-App Auto Update Manager Card
+        item {
+            AppAutoUpdateCard(
+                state = state,
+                onUrlChange = onUpdateUrlChange,
+                onCheckUpdates = onCheckUpdates,
+                onAutoUpdate = onAutoUpdate,
+                onInstallDownloadedApk = onInstallDownloadedApk,
+                onOpenInstallPermissionSettings = openUnknownAppsSettings
+            )
+        }
     }
 
     if (showAboutLicenses) {
         GplLicenseAttributionDialog(onDismiss = { showAboutLicenses = false })
+    }
+}
+
+@Composable
+private fun AppAutoUpdateCard(
+    state: BotUiState,
+    onUrlChange: (String) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onAutoUpdate: () -> Unit,
+    onInstallDownloadedApk: () -> Unit,
+    onOpenInstallPermissionSettings: () -> Unit
+) {
+    val upd = state.appUpdateState
+    val isBusy = upd.status == AppUpdateStatus.CHECKING || upd.status == AppUpdateStatus.DOWNLOADING
+    val hasDownloadedApk = !upd.downloadedApkPath.isNullOrBlank() &&
+        (upd.status == AppUpdateStatus.DOWNLOADED || upd.status == AppUpdateStatus.AWAITING_PERMISSION)
+
+    val pillLabel = when (upd.status) {
+        AppUpdateStatus.CHECKING -> "CHECKING"
+        AppUpdateStatus.UPDATE_AVAILABLE -> "UPDATE READY"
+        AppUpdateStatus.DOWNLOADING -> "DOWNLOADING"
+        AppUpdateStatus.DOWNLOADED -> "DOWNLOADED"
+        AppUpdateStatus.AWAITING_PERMISSION -> "PERMISSION"
+        AppUpdateStatus.INSTALLING -> "INSTALLING"
+        AppUpdateStatus.UP_TO_DATE -> "UP TO DATE"
+        AppUpdateStatus.ERROR -> "ERROR"
+        AppUpdateStatus.IDLE -> "GITHUB APK"
+    }
+    val pillActive = upd.status == AppUpdateStatus.UPDATE_AVAILABLE ||
+        upd.status == AppUpdateStatus.DOWNLOADED ||
+        upd.status == AppUpdateStatus.INSTALLING ||
+        upd.status == AppUpdateStatus.UP_TO_DATE
+
+    BentoCard(highlighted = upd.updateAvailable || upd.status == AppUpdateStatus.DOWNLOADING) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                Icon(
+                    imageVector = Icons.Filled.Download,
+                    contentDescription = "Auto Update Manager",
+                    tint = BotLime,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "App Auto-Update",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = BotWhite
+                )
+            }
+            StatusPill(label = pillLabel, active = pillActive)
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Installed: v${upd.installedVersionName} (code ${upd.installedVersionCode})",
+                fontFamily = JetBrainsMonoFontFamily,
+                style = MaterialTheme.typography.bodySmall,
+                color = BotTextSecondary,
+                modifier = Modifier.testTag("installed_app_version_text")
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Text(
+                    text = if (upd.canInstallPackages) "Unknown Apps: Allowed" else "Install Perm: Needed",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (upd.canInstallPackages) BotLime else LogWarnColor
+                )
+            }
+        }
+
+        if (upd.updateAvailable && !upd.remoteTag.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = BotLimeDim,
+                border = BorderStroke(1.dp, BotLime.copy(alpha = 0.7f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("new_version_available_banner")
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "NEW VERSION AVAILABLE • ${upd.remoteTag}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = BotLime,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (upd.remoteApkSizeBytes > 0L) {
+                            Text(
+                                text = BotSetupManager.formatBytes(upd.remoteApkSizeBytes),
+                                fontFamily = JetBrainsMonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = BotWhite
+                            )
+                        }
+                    }
+                    if (!upd.releaseNotes.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = upd.releaseNotes,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = BotWhite,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("update_release_notes_text")
+                        )
+                    }
+                }
+            }
+        } else if (upd.status == AppUpdateStatus.UP_TO_DATE && !upd.remoteTag.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Up to date with GitHub release ${upd.remoteTag}.",
+                style = MaterialTheme.typography.bodySmall,
+                color = BotLime
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        MonochromeTextField(
+            value = upd.downloadUrlInput,
+            onValueChange = onUrlChange,
+            label = "GitHub Release APK URL",
+            placeholder = UpdateManager.DEFAULT_APK_DOWNLOAD_URL,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("update_apk_url_input")
+        )
+
+        if (upd.status == AppUpdateStatus.DOWNLOADING ||
+            upd.status == AppUpdateStatus.DOWNLOADED ||
+            upd.status == AppUpdateStatus.AWAITING_PERMISSION ||
+            upd.status == AppUpdateStatus.INSTALLING
+        ) {
+            Spacer(modifier = Modifier.height(12.dp))
+            val pct = (upd.downloadProgress * 100f).toInt().coerceIn(0, 100)
+            val downloadedMb = upd.bytesDownloaded / (1024.0 * 1024.0)
+            val totalMb = upd.totalBytes / (1024.0 * 1024.0)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = when (upd.status) {
+                        AppUpdateStatus.DOWNLOADING -> "Downloading APK..."
+                        AppUpdateStatus.AWAITING_PERMISSION -> "Waiting for Unknown Apps permission"
+                        AppUpdateStatus.INSTALLING -> "Installing via Android Package Installer..."
+                        else -> "APK Ready"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BotWhite
+                )
+                Text(
+                    text = if (upd.totalBytes > 0L) {
+                        String.format("%d%% • %.1f / %.1f MB", pct, downloadedMb, totalMb)
+                    } else {
+                        String.format("%.1f MB", downloadedMb)
+                    },
+                    fontFamily = JetBrainsMonoFontFamily,
+                    style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
+                    color = BotLime,
+                    modifier = Modifier.testTag("update_download_metrics_text")
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            LinearProgressIndicator(
+                progress = { upd.downloadProgress.coerceIn(0f, 1f) },
+                color = BotLime,
+                trackColor = BotBlack,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .testTag("update_download_progress_bar")
+            )
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !upd.canInstallPackages) {
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onOpenInstallPermissionSettings,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("grant_install_permission_button"),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, LogWarnColor.copy(alpha = 0.7f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = BotCardElevated,
+                    contentColor = LogWarnColor
+                )
+            ) {
+                Icon(Icons.Filled.Warning, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Allow 'Install Unknown Apps' in Settings", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+
+        upd.errorMessage?.let { err ->
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = err,
+                style = MaterialTheme.typography.bodySmall,
+                color = LogErrorColor,
+                modifier = Modifier.testTag("update_error_text")
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = onCheckUpdates,
+                enabled = !isBusy,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("check_updates_button"),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, BotBorder),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = BotCardElevated,
+                    contentColor = BotWhite,
+                    disabledContentColor = BotTextMuted
+                )
+            ) {
+                if (upd.status == AppUpdateStatus.CHECKING) {
+                    CircularProgressIndicator(
+                        color = BotLime,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Checking...", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                } else {
+                    Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Check Updates", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                }
+            }
+
+            Button(
+                onClick = {
+                    if (hasDownloadedApk) {
+                        onInstallDownloadedApk()
+                    } else {
+                        onAutoUpdate()
+                    }
+                },
+                enabled = !isBusy,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("auto_update_button"),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BotLime,
+                    contentColor = BotBlack,
+                    disabledContainerColor = BotLimeDim,
+                    disabledContentColor = BotLime
+                )
+            ) {
+                if (upd.status == AppUpdateStatus.DOWNLOADING) {
+                    CircularProgressIndicator(
+                        color = BotLime,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "${(upd.downloadProgress * 100f).toInt()}%",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                } else {
+                    Icon(Icons.Filled.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (hasDownloadedApk) "Install APK" else "Auto Update",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
     }
 }
 

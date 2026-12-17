@@ -243,3 +243,36 @@ data class InstalledPackage(
     val installedOnDisk: Boolean,
     val sizeKb: Long
 )
+
+enum class AppUpdateStatus {
+    IDLE,
+    CHECKING,
+    UP_TO_DATE,
+    UPDATE_AVAILABLE,
+    DOWNLOADING,
+    DOWNLOADED,
+    AWAITING_PERMISSION,
+    INSTALLING,
+    ERROR
+}
+
+data class AppUpdateState(
+    val status: AppUpdateStatus = AppUpdateStatus.IDLE,
+    val installedVersionName: String = "1.0",
+    val installedVersionCode: Long = 1L,
+    val remoteTag: String? = null,
+    val remoteReleaseName: String? = null,
+    val remoteVersionCode: Long? = null,
+    val releaseNotes: String? = null,
+    val releasePublishedAt: String? = null,
+    val remoteApkSizeBytes: Long = 0L,
+    val downloadUrlInput: String = "https://github.com/usernamezain/Nancy-Bot-APk/releases/latest/download/BotEngine-latest.apk",
+    val updateAvailable: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val bytesDownloaded: Long = 0L,
+    val totalBytes: Long = 0L,
+    val downloadedApkPath: String? = null,
+    val canInstallPackages: Boolean = true,
+    val errorMessage: String? = null
+)
+
