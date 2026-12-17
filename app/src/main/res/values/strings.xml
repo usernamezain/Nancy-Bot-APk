@@ -1,0 +1,16 @@
+<resources>
+    <string name="app_name">BotEngine</string>
+    <string name="notification_channel_name">BotEngine Runtime</string>
+    <string name="notification_channel_desc">Keeps the local WhatsApp Multi-Device bot engine active in the background.</string>
+    <string name="notification_action_stop">Stop</string>
+    <string name="nav_dashboard">Engine</string>
+    <string name="nav_toggles">Modules</string>
+    <string name="nav_vault">Vault</string>
+    <string name="nav_console">Console</string>
+    <string name="nav_packages">Packages</string>
+    <string name="engine_start">START ENGINE</string>
+    <string name="engine_stop">STOP ENGINE</string>
+    <string name="battery_optimization_btn">Battery Exemption</string>
+    <string name="battery_exempt_active">Unrestricted</string>
+    <string name="battery_exempt_needed">Allow Unrestricted</string>
+</resources>

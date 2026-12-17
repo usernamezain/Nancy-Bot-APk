@@ -1,0 +1,84 @@
+{
+  "manifestVersion": 1,
+  "remoteDefaultUrl": "https://raw.githubusercontent.com/usernamezain/Nancy-Bot/main/plugins-manifest.json",
+  "plugins": [
+    {
+      "id": "vault-snapshot",
+      "name": "Vault Snapshot",
+      "category": "vault",
+      "version": "1.1.0",
+      "sizeKb": 3,
+      "commands": ["vsave", "vsaved"],
+      "description": "Bookmark any quoted image, video, audio, or text straight into the AES-256-GCM Encrypted Vault.",
+      "requiredPackages": ["@whiskeysockets/baileys"],
+      "fileName": "vault-snapshot.js",
+      "assetPath": "plugin-registry/vault/vault-snapshot.js",
+      "downloadUrl": ""
+    },
+    {
+      "id": "group-digest",
+      "name": "Group Digest",
+      "category": "groups",
+      "version": "1.0.2",
+      "sizeKb": 2,
+      "commands": ["gdigest", "gstats"],
+      "description": "Summarizes active group participants, admin count, and security state in one card.",
+      "requiredPackages": ["@whiskeysockets/baileys"],
+      "fileName": "group-digest.js",
+      "assetPath": "plugin-registry/groups/group-digest.js",
+      "downloadUrl": ""
+    },
+    {
+      "id": "media-archive",
+      "name": "Media Archiver",
+      "category": "media",
+      "version": "1.2.0",
+      "sizeKb": 3,
+      "commands": ["marchive", "savehd"],
+      "description": "Decrypts quoted WhatsApp media/view-once attachments into vault/saved_media/ with metadata.",
+      "requiredPackages": ["@whiskeysockets/baileys"],
+      "fileName": "media-archive.js",
+      "assetPath": "plugin-registry/media/media-archive.js",
+      "downloadUrl": ""
+    },
+    {
+      "id": "purge-links",
+      "name": "Strict Link Guard",
+      "category": "moderation",
+      "version": "1.0.4",
+      "sizeKb": 2,
+      "commands": ["purgelink", "strictmode"],
+      "description": "Modular link deletion & moderation helper syncing group invite protection.",
+      "requiredPackages": ["@whiskeysockets/baileys"],
+      "fileName": "purge-links.js",
+      "assetPath": "plugin-registry/moderation/purge-links.js",
+      "downloadUrl": ""
+    },
+    {
+      "id": "quick-ping",
+      "name": "Latency & Heap Probe",
+      "category": "utilities",
+      "version": "1.1.0",
+      "sizeKb": 2,
+      "commands": ["qping", "uptime"],
+      "description": "Reports event-loop latency, RSS memory, and Nancy-Bot uptime in tabular text.",
+      "requiredPackages": [],
+      "fileName": "quick-ping.js",
+      "assetPath": "plugin-registry/utilities/quick-ping.js",
+      "downloadUrl": ""
+    },
+    {
+      "id": "smart-afk",
+      "name": "Smart AFK Auto-Responder",
+      "category": "autoReplies",
+      "version": "1.0.5",
+      "sizeKb": 2,
+      "commands": ["afk", "back"],
+      "description": "Lightweight AFK status toggle with instant timestamp tracking.",
+      "requiredPackages": [],
+      "fileName": "smart-afk.js",
+      "assetPath": "plugin-registry/autoReplies/smart-afk.js",
+      "downloadUrl": ""
+    }
+  ]
+}

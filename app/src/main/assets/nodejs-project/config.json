@@ -1,0 +1,55 @@
+{
+  "botName": "Nancy-Bot",
+  "prefix": ".",
+  "ownerNumber": "923000000000",
+  "autoRead": false,
+  "antiDelete": false,
+  "categories": {
+    "groups": {
+      "enabled": true,
+      "features": {
+        "tagall": true,
+        "antilink": true,
+        "welcome": false,
+        "kick": true
+      }
+    },
+    "media": {
+      "enabled": true,
+      "features": {
+        "sticker": true,
+        "toimg": true,
+        "ytdl": true
+      }
+    },
+    "ai": {
+      "enabled": true,
+      "features": {
+        "chat": true,
+        "summarize": true
+      }
+    },
+    "moderation": {
+      "enabled": true,
+      "features": {
+        "mute": true,
+        "warn": true
+      }
+    },
+    "utilities": {
+      "enabled": true,
+      "features": {
+        "ping": true,
+        "menu": true,
+        "owner": true
+      }
+    },
+    "autoReplies": {
+      "enabled": false,
+      "features": {
+        "greeting": false,
+        "afk": false
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "BotEngine",
+  "description": "Standalone offline-capable Android controller for a local Node.js WhatsApp Multi-Device (Baileys) bot with foreground service, live WebSocket log console, and on-device npm package installer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
