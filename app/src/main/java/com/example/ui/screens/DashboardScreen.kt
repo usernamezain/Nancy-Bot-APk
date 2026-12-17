@@ -25,10 +25,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
@@ -41,6 +44,7 @@ import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
@@ -48,6 +52,7 @@ import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -60,6 +65,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -140,6 +146,9 @@ fun DashboardScreen(
     onInstallDownloadedApk: () -> Unit = {},
     onRefreshInstallPermission: () -> Unit = {},
     onConsumeInstallPermissionPrompt: () -> Unit = {},
+    onViewNodeLog: () -> Unit = {},
+    onResetEngineState: () -> Unit = {},
+    onDismissNodeLogDialog: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -563,7 +572,7 @@ fun DashboardScreen(
                             Icon(Icons.Filled.Bolt, contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (autoSetup.canResume || autoSetup.errorMessage != null) {
+                                text = if (!autoSetup.circuitBreakerTripped && (autoSetup.canResume || autoSetup.errorMessage != null)) {
                                     "Resume / Retry Setup"
                                 } else {
                                     "Auto Setup & Start"
@@ -574,7 +583,7 @@ fun DashboardScreen(
                         }
                     }
 
-                    if (autoSetup.isRunning || autoSetup.previewNotice != null || autoSetup.errorMessage != null) {
+                    if (autoSetup.isRunning || autoSetup.previewNotice != null || autoSetup.errorMessage != null || autoSetup.circuitBreakerTripped) {
                         Spacer(modifier = Modifier.height(10.dp))
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -582,7 +591,7 @@ fun DashboardScreen(
                             border = BorderStroke(
                                 1.dp,
                                 when {
-                                    autoSetup.errorMessage != null -> LogErrorColor.copy(alpha = 0.6f)
+                                    autoSetup.circuitBreakerTripped || autoSetup.errorMessage != null -> LogErrorColor.copy(alpha = 0.7f)
                                     autoSetup.previewNotice != null -> LogWarnColor.copy(alpha = 0.6f)
                                     else -> BotLime.copy(alpha = 0.45f)
                                 }
@@ -592,7 +601,29 @@ fun DashboardScreen(
                                 .testTag("auto_setup_status_card")
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
-                                if (autoSetup.isRunning || autoSetup.progress > 0f) {
+                                if (autoSetup.circuitBreakerTripped) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("circuit_breaker_banner")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Warning,
+                                            contentDescription = "Crash Loop Guard Active",
+                                            tint = LogErrorColor,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "CRASH-LOOP GUARD STOPPED STEP 5/5 (${autoSetup.step5CrashCount}/2)",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = LogErrorColor,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                } else if (autoSetup.isRunning || autoSetup.progress > 0f) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -642,7 +673,67 @@ fun DashboardScreen(
                                         modifier = Modifier.testTag("auto_setup_error_text")
                                     )
                                 }
-                                Spacer(modifier = Modifier.height(8.dp))
+                                Spacer(modifier = Modifier.height(10.dp))
+                                if (autoSetup.circuitBreakerTripped || autoSetup.errorMessage != null) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = onViewNodeLog,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("view_node_log_button"),
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, BotLime.copy(alpha = 0.65f)),
+                                            colors = ButtonDefaults.outlinedButtonColors(
+                                                containerColor = BotBlack,
+                                                contentColor = BotLime
+                                            )
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Article,
+                                                contentDescription = "View Node Log",
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "View Node Log",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = onResetEngineState,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("reset_engine_state_button"),
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, LogErrorColor.copy(alpha = 0.65f)),
+                                            colors = ButtonDefaults.outlinedButtonColors(
+                                                containerColor = BotBlack,
+                                                contentColor = LogErrorColor
+                                            )
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.RestartAlt,
+                                                contentDescription = "Reset Engine State",
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "Reset Engine State",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                }
                                 var copiedError by remember(autoSetup.errorMessage, autoSetup.stepLabel) {
                                     mutableStateOf(false)
                                 }
@@ -656,6 +747,7 @@ fun DashboardScreen(
                                                 val payload = buildString {
                                                     appendLine("Step: ${autoSetup.stepLabel}")
                                                     appendLine("Progress: ${(autoSetup.progress * 100).toInt()}%")
+                                                    appendLine("Step5CrashCount: ${autoSetup.step5CrashCount}")
                                                     append("Error: ${autoSetup.errorMessage}")
                                                 }
                                                 clipboardManager.setText(AnnotatedString(payload))
@@ -1258,6 +1350,106 @@ fun DashboardScreen(
     if (showAboutLicenses) {
         GplLicenseAttributionDialog(onDismiss = { showAboutLicenses = false })
     }
+
+    val nodeLogContent = state.nodeLogDialogContent
+    if (nodeLogContent != null) {
+        NodeOutputLogDialog(
+            logContent = nodeLogContent,
+            onCopy = {
+                clipboardManager.setText(AnnotatedString(nodeLogContent))
+                onCopyText(nodeLogContent, "Copied node_output.log")
+            },
+            onOpenConsole = {
+                onDismissNodeLogDialog()
+                onOpenConsole()
+            },
+            onDismiss = onDismissNodeLogDialog
+        )
+    }
+}
+
+@Composable
+private fun NodeOutputLogDialog(
+    logContent: String,
+    onCopy: () -> Unit,
+    onOpenConsole: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scrollState = rememberScrollState()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = BotCard,
+        titleContentColor = BotWhite,
+        textContentColor = BotWhite,
+        modifier = Modifier.testTag("node_output_log_dialog"),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Filled.Article,
+                    contentDescription = null,
+                    tint = BotLime,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "node_output.log",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = BotWhite
+                )
+            }
+        },
+        text = {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = BotBlack,
+                border = BorderStroke(1.dp, BotBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(280.dp)
+            ) {
+                Text(
+                    text = logContent,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BotWhite,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scrollState)
+                        .padding(10.dp)
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("close_node_log_dialog_button")
+            ) {
+                Text("Close", color = BotLime)
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    onClick = onCopy,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("copy_node_log_dialog_button")
+                ) {
+                    Text("Copy Log", color = BotWhite)
+                }
+                TextButton(
+                    onClick = onOpenConsole,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("node_log_open_console_button")
+                ) {
+                    Text("Console", color = BotTextSecondary)
+                }
+            }
+        }
+    )
 }
 
 @Composable

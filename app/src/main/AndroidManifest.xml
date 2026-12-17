@@ -39,6 +39,20 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <service
+            android:name=".service.NodeEngineService"
+            android:enabled="true"
+            android:exported="false"
+            android:process=":node"
+            android:foregroundServiceType="dataSync" />
+
+        <service
+            android:name=".service.NodePreflightService"
+            android:enabled="true"
+            android:exported="false"
+            android:process=":node_diag"
+            android:foregroundServiceType="dataSync" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

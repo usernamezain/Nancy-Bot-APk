@@ -1,8 +1,10 @@
 #include <jni.h>
 #include <node.h>
 #include <android/log.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -14,7 +16,35 @@ static JavaVM *gJvm = nullptr;
 static jclass gNodeBridgeClass = nullptr;
 static jmethodID gOnNativeOutputMethod = nullptr;
 static int gPipeFd[2] = {-1, -1};
+static int gLogFd = -1;
 static pthread_t gStdoutThread;
+
+static const char *signalName(int sig) {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV";
+        case SIGABRT: return "SIGABRT";
+        case SIGBUS: return "SIGBUS";
+        case SIGFPE: return "SIGFPE";
+        case SIGILL: return "SIGILL";
+        default: return "UNKNOWN";
+    }
+}
+
+static void writeLogFdRaw(const char *data, size_t len) {
+    if (gLogFd >= 0 && data != nullptr && len > 0) {
+        ssize_t ignored = write(gLogFd, data, len);
+        (void) ignored;
+    }
+}
+
+static void nativeCrashSignalHandler(int sig) {
+    const char *prefix = "\n[NATIVE_FATAL] libnode.so terminated by signal ";
+    const char *name = signalName(sig);
+    writeLogFdRaw(prefix, strlen(prefix));
+    writeLogFdRaw(name, strlen(name));
+    writeLogFdRaw("\n", 1);
+    _exit(128 + sig);
+}
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void * /* reserved */) {
     gJvm = vm;
@@ -38,6 +68,12 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void * /* reserved */) 
 static void emitLineToKotlin(JNIEnv *env, const std::string &line) {
     if (line.empty()) return;
     __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "%s", line.c_str());
+
+    if (gLogFd >= 0) {
+        writeLogFdRaw(line.data(), line.size());
+        writeLogFdRaw("\n", 1);
+    }
+
     if (env != nullptr && gNodeBridgeClass != nullptr && gOnNativeOutputMethod != nullptr) {
         jsize len = static_cast<jsize>(line.size());
         jbyteArray jBytes = env->NewByteArray(len);
@@ -107,6 +143,58 @@ Java_com_example_service_NodeBridge_nativeSetEnv(
     }
     if (k != nullptr) env->ReleaseStringUTFChars(key, k);
     if (v != nullptr) env->ReleaseStringUTFChars(value, v);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_example_service_NodeBridge_nativeChdir(
+    JNIEnv *env,
+    jobject /* thiz */,
+    jstring path
+) {
+    if (path == nullptr) return -1;
+    const char *p = env->GetStringUTFChars(path, nullptr);
+    if (p == nullptr) return -1;
+    int res = chdir(p);
+    int err = (res == 0) ? 0 : -errno;
+    env->ReleaseStringUTFChars(path, p);
+    return static_cast<jint>(err);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_example_service_NodeBridge_nativeSetLogFile(
+    JNIEnv *env,
+    jobject /* thiz */,
+    jstring path
+) {
+    if (path == nullptr) return JNI_FALSE;
+    const char *p = env->GetStringUTFChars(path, nullptr);
+    if (p == nullptr) return JNI_FALSE;
+    int newFd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    env->ReleaseStringUTFChars(path, p);
+    if (newFd < 0) {
+        return JNI_FALSE;
+    }
+    if (gLogFd >= 0) {
+        close(gLogFd);
+    }
+    gLogFd = newFd;
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_service_NodeBridge_nativeInstallCrashSignalHandlers(
+    JNIEnv * /* env */,
+    jobject /* thiz */
+) {
+    struct sigaction sa {};
+    sa.sa_handler = nativeCrashSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    sigaction(SIGFPE, &sa, nullptr);
+    sigaction(SIGILL, &sa, nullptr);
 }
 
 extern "C" JNIEXPORT jint JNICALL

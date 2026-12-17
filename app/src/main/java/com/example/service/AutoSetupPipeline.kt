@@ -27,6 +27,10 @@ object SetupStateGuard {
     const val KEY_SETUP_IN_PROGRESS = "setup_in_progress"
     const val KEY_LAST_COMPLETED_STEP = "last_completed_step"
     const val KEY_LAST_SETUP_ERROR = "last_setup_error"
+    const val KEY_STEP5_CRASH_COUNT = "step5_crash_count"
+    const val STEP5_CRASH_LIMIT = 2
+    const val CIRCUIT_BREAKER_MESSAGE =
+        "Native engine (libnode.so) crashed twice while starting index.js. Check Live Console or node_output.log."
 
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -36,6 +40,22 @@ object SetupStateGuard {
 
     fun getLastCompletedStep(context: Context): Int =
         prefs(context).getInt(KEY_LAST_COMPLETED_STEP, 0)
+
+    fun getStep5CrashCount(context: Context): Int =
+        prefs(context).getInt(KEY_STEP5_CRASH_COUNT, 0)
+
+    fun isCircuitBreakerTripped(context: Context): Boolean =
+        getStep5CrashCount(context) >= STEP5_CRASH_LIMIT
+
+    fun incrementStep5CrashCount(context: Context): Int {
+        val next = getStep5CrashCount(context) + 1
+        prefs(context).edit().putInt(KEY_STEP5_CRASH_COUNT, next).apply()
+        return next
+    }
+
+    fun resetStep5CrashCount(context: Context) {
+        prefs(context).edit().putInt(KEY_STEP5_CRASH_COUNT, 0).apply()
+    }
 
     fun markSetupStarted(context: Context) {
         prefs(context).edit()
@@ -63,6 +83,15 @@ object SetupStateGuard {
         prefs(context).edit()
             .putBoolean(KEY_SETUP_IN_PROGRESS, false)
             .putInt(KEY_LAST_COMPLETED_STEP, 5)
+            .putInt(KEY_STEP5_CRASH_COUNT, 0)
+            .remove(KEY_LAST_SETUP_ERROR)
+            .apply()
+    }
+
+    fun resetEngineState(context: Context) {
+        prefs(context).edit()
+            .putBoolean(KEY_SETUP_IN_PROGRESS, false)
+            .putInt(KEY_STEP5_CRASH_COUNT, 0)
             .remove(KEY_LAST_SETUP_ERROR)
             .apply()
     }
@@ -72,11 +101,13 @@ object SetupStateGuard {
         val inProgress = sp.getBoolean(KEY_SETUP_IN_PROGRESS, false)
         val lastStep = sp.getInt(KEY_LAST_COMPLETED_STEP, 0)
         val lastErr = sp.getString(KEY_LAST_SETUP_ERROR, null)
+        val crashCount = sp.getInt(KEY_STEP5_CRASH_COUNT, 0)
         return recoverFromValues(
             inProgress = inProgress,
             lastCompletedStep = lastStep,
             lastError = lastErr,
-            crashFallback = CrashLogger.readLastCrashLog(context)?.lineSequence()?.take(4)?.joinToString(" | ")
+            crashFallback = CrashLogger.readLastCrashLog(context)?.lineSequence()?.take(4)?.joinToString(" | "),
+            step5CrashCount = crashCount
         )?.also {
             sp.edit().putBoolean(KEY_SETUP_IN_PROGRESS, false).apply()
         }
@@ -86,8 +117,22 @@ object SetupStateGuard {
         inProgress: Boolean,
         lastCompletedStep: Int,
         lastError: String?,
-        crashFallback: String?
+        crashFallback: String?,
+        step5CrashCount: Int = 0
     ): AutoSetupState? {
+        if (step5CrashCount >= STEP5_CRASH_LIMIT) {
+            return AutoSetupState(
+                isRunning = false,
+                currentStepIndex = 5,
+                totalSteps = 5,
+                stepLabel = "Step 5/5 Halted (Crash-Loop Circuit Breaker)",
+                progress = 0.95f,
+                errorMessage = CIRCUIT_BREAKER_MESSAGE,
+                canResume = false,
+                step5CrashCount = step5CrashCount,
+                circuitBreakerTripped = true
+            )
+        }
         if (!inProgress && lastError.isNullOrBlank()) return null
         val stepNum = (lastCompletedStep + 1).coerceIn(1, 5)
         val resolvedError = when {
@@ -102,7 +147,9 @@ object SetupStateGuard {
             stepLabel = "Interrupted at Step $stepNum/5",
             progress = (lastCompletedStep.coerceIn(0, 4) / 5f),
             errorMessage = resolvedError,
-            canResume = true
+            canResume = true,
+            step5CrashCount = step5CrashCount,
+            circuitBreakerTripped = false
         )
     }
 }
@@ -241,6 +288,26 @@ object AutoSetupPipeline {
         }
 
         val appContext = context.applicationContext
+        if (SetupStateGuard.isCircuitBreakerTripped(appContext)) {
+            val crashCount = SetupStateGuard.getStep5CrashCount(appContext)
+            SetupStateGuard.markSetupFailed(appContext, 5, SetupStateGuard.CIRCUIT_BREAKER_MESSAGE)
+            val tripped = AutoSetupState(
+                isRunning = false,
+                currentStepIndex = 5,
+                totalSteps = 5,
+                stepLabel = "Step 5/5 Halted (Crash-Loop Circuit Breaker)",
+                progress = 0.95f,
+                errorMessage = SetupStateGuard.CIRCUIT_BREAKER_MESSAGE,
+                canResume = false,
+                step5CrashCount = crashCount,
+                circuitBreakerTripped = true
+            )
+            onTerminalLine("\u001B[1;31m[CIRCUIT_BREAKER]\u001B[0m ${SetupStateGuard.CIRCUIT_BREAKER_MESSAGE}")
+            onLog(LogLevel.ERROR, "AUTO_5", SetupStateGuard.CIRCUIT_BREAKER_MESSAGE)
+            onState(tripped)
+            return@withContext Result.failure(IllegalStateException(SetupStateGuard.CIRCUIT_BREAKER_MESSAGE))
+        }
+
         val usrDir = TermuxBootstrapInstaller.getUsrDir(appContext)
         val homeDir = appContext.filesDir
         SetupStateGuard.markSetupStarted(appContext)
@@ -250,7 +317,13 @@ object AutoSetupPipeline {
         var activeProgress = 0.15f
 
         fun failPipeline(stepIdx: Int, stepTitle: String, progress: Float, t: Throwable): Result<AutoSetupState> {
-            val detail = "${t::class.java.simpleName}: ${t.message ?: "Unknown setup error"}"
+            val crashCount = SetupStateGuard.getStep5CrashCount(appContext)
+            val tripped = stepIdx == 5 && crashCount >= SetupStateGuard.STEP5_CRASH_LIMIT
+            val detail = if (tripped) {
+                SetupStateGuard.CIRCUIT_BREAKER_MESSAGE
+            } else {
+                "${t::class.java.simpleName}: ${t.message ?: "Unknown setup error"}"
+            }
             CrashLogger.recordSetupCrash(appContext, stepIdx, stepTitle, t)
             SetupStateGuard.markSetupFailed(appContext, stepIdx, detail)
             onTerminalLine("\u001B[1;31m[CRASH_GUARD]\u001B[0m Step $stepIdx/5 ($stepTitle) failed: $detail")
@@ -259,10 +332,16 @@ object AutoSetupPipeline {
                 isRunning = false,
                 currentStepIndex = stepIdx,
                 totalSteps = 5,
-                stepLabel = "Step $stepIdx/5 Failed: $stepTitle",
+                stepLabel = if (tripped) {
+                    "Step 5/5 Halted (Crash-Loop Circuit Breaker)"
+                } else {
+                    "Step $stepIdx/5 Failed: $stepTitle"
+                },
                 progress = progress,
                 errorMessage = detail,
-                canResume = true
+                canResume = !tripped,
+                step5CrashCount = crashCount,
+                circuitBreakerTripped = tripped
             )
             onState(failed)
             return Result.failure(t)
@@ -468,28 +547,38 @@ object AutoSetupPipeline {
                 return@withContext failPipeline(4, "npm dependencies", 0.85f, t)
             }
 
-            // ── Step 5: Launch via Bundled libnode.so + Verify Port 3000 ──────────
+            // ── Step 5: Isolated :node Launch + Diagnostic Pre-Flight + Port 3000 ──
             activeStepIndex = 5
             activeStepName = "Start Bot Engine"
             activeProgress = 0.95f
+            if (SetupStateGuard.isCircuitBreakerTripped(appContext)) {
+                return@withContext failPipeline(
+                    5,
+                    "Circuit Breaker",
+                    0.95f,
+                    IllegalStateException(SetupStateGuard.CIRCUIT_BREAKER_MESSAGE)
+                )
+            }
             onState(
                 AutoSetupState(
                     isRunning = true,
                     currentStepIndex = 5,
                     totalSteps = 5,
-                    stepLabel = "Step 5/5: Starting Nancy-Bot & checking port 3000...",
-                    progress = 0.95f
+                    stepLabel = "Step 5/5: Running libnode diagnostic & starting port 3000...",
+                    progress = 0.95f,
+                    step5CrashCount = SetupStateGuard.getStep5CrashCount(appContext)
                 )
             )
             try {
                 if (shouldUseLibNodeLaunch(hasBundledLibNode)) {
                     onTerminalLine("\u001B[1;32m${NodeBridge.LIBNODE_DETECTED_LOG}\u001B[0m")
-                    onTerminalLine("\u001B[1;32m[AUTO 5/5]\u001B[0m Launching ${activeBotDir.name}/index.js via BotService...")
+                    onTerminalLine("\u001B[1;32m[AUTO 5/5]\u001B[0m Launching ${activeBotDir.name}/index.js in isolated :node process...")
                     onLog(LogLevel.INFO, "AUTO_5", NodeBridge.LIBNODE_DETECTED_LOG)
 
-                    val startOutcome = BotServiceController.startAndAwaitReady(appContext, timeoutMs = 15_000L)
+                    val startOutcome = BotServiceController.startAndAwaitReady(appContext, timeoutMs = 10_000L)
                     return@withContext startOutcome.fold(
                         onSuccess = {
+                            SetupStateGuard.resetStep5CrashCount(appContext)
                             SetupStateGuard.markSetupFinished(appContext)
                             val doneState = AutoSetupState(
                                 isRunning = false,
@@ -497,7 +586,9 @@ object AutoSetupPipeline {
                                 totalSteps = 5,
                                 stepLabel = "Ready • Nancy-Bot running on port 3000",
                                 progress = 1.0f,
-                                canResume = false
+                                canResume = false,
+                                step5CrashCount = 0,
+                                circuitBreakerTripped = false
                             )
                             onState(doneState)
                             Result.success(doneState)
@@ -512,9 +603,10 @@ object AutoSetupPipeline {
                     is NodePreflightResult.Ready -> {
                         onTerminalLine("\u001B[1;32m[AUTO 5/5]\u001B[0m Starting node index.js under persistent BotService...")
                         onLog(LogLevel.INFO, "AUTO_5", "Launching node index.js bound to BotService")
-                        val startOutcome = BotServiceController.startAndAwaitReady(appContext, timeoutMs = 15_000L)
+                        val startOutcome = BotServiceController.startAndAwaitReady(appContext, timeoutMs = 10_000L)
                         return@withContext startOutcome.fold(
                             onSuccess = {
+                                SetupStateGuard.resetStep5CrashCount(appContext)
                                 SetupStateGuard.markSetupFinished(appContext)
                                 val doneState = AutoSetupState(
                                     isRunning = false,
@@ -522,7 +614,9 @@ object AutoSetupPipeline {
                                     totalSteps = 5,
                                     stepLabel = "Ready • Nancy-Bot running on port 3000",
                                     progress = 1.0f,
-                                    canResume = false
+                                    canResume = false,
+                                    step5CrashCount = 0,
+                                    circuitBreakerTripped = false
                                 )
                                 onState(doneState)
                                 Result.success(doneState)

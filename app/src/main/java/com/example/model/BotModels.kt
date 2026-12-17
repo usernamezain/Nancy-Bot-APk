@@ -125,7 +125,9 @@ data class AutoSetupState(
     val progress: Float = 0f,
     val previewNotice: String? = null,
     val errorMessage: String? = null,
-    val canResume: Boolean = false
+    val canResume: Boolean = false,
+    val step5CrashCount: Int = 0,
+    val circuitBreakerTripped: Boolean = false
 )
 
 data class StorageBreakdown(

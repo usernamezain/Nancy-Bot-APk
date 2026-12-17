@@ -566,6 +566,39 @@ class VaultAndPluginArchitectureTest {
         val defaultState = com.example.model.AppUpdateState()
         assertEquals(com.example.service.UpdateManager.DEFAULT_APK_DOWNLOAD_URL, defaultState.downloadUrlInput)
     }
+
+    @Test
+    fun `step 5 circuit breaker halts crash loop at two failures and allows single retry`() {
+        val singleCrash = com.example.service.SetupStateGuard.recoverFromValues(
+            inProgress = true,
+            lastCompletedStep = 4,
+            lastError = null,
+            crashFallback = null,
+            step5CrashCount = 1
+        )
+        assertTrue(singleCrash != null)
+        assertFalse(singleCrash!!.circuitBreakerTripped)
+        assertTrue(singleCrash.canResume)
+        assertEquals(1, singleCrash.step5CrashCount)
+
+        val tripped = com.example.service.SetupStateGuard.recoverFromValues(
+            inProgress = true,
+            lastCompletedStep = 4,
+            lastError = null,
+            crashFallback = null,
+            step5CrashCount = 2
+        )
+        assertTrue(tripped != null)
+        assertTrue(tripped!!.circuitBreakerTripped)
+        assertFalse(tripped.canResume)
+        assertFalse(tripped.isRunning)
+        assertEquals(2, tripped.step5CrashCount)
+        assertEquals(com.example.service.SetupStateGuard.CIRCUIT_BREAKER_MESSAGE, tripped.errorMessage)
+
+        val defaultSetup = com.example.model.AutoSetupState()
+        assertEquals(0, defaultSetup.step5CrashCount)
+        assertFalse(defaultSetup.circuitBreakerTripped)
+    }
 }
 
 

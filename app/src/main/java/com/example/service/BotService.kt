@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -30,8 +31,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
+import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 
 object BotServiceController {
@@ -92,6 +96,27 @@ object BotServiceController {
     fun startAutoSetup(context: Context) {
         if (_autoSetupState.value.isRunning) return
         val appContext = context.applicationContext
+        if (SetupStateGuard.isCircuitBreakerTripped(appContext)) {
+            val count = SetupStateGuard.getStep5CrashCount(appContext)
+            _autoSetupState.value = SetupStateGuard.recoverFromValues(
+                inProgress = false,
+                lastCompletedStep = 4,
+                lastError = SetupStateGuard.CIRCUIT_BREAKER_MESSAGE,
+                crashFallback = null,
+                step5CrashCount = count
+            ) ?: AutoSetupState(
+                isRunning = false,
+                currentStepIndex = 5,
+                totalSteps = 5,
+                stepLabel = "Step 5/5 Halted (Crash-Loop Circuit Breaker)",
+                progress = 0.95f,
+                errorMessage = SetupStateGuard.CIRCUIT_BREAKER_MESSAGE,
+                canResume = false,
+                step5CrashCount = count,
+                circuitBreakerTripped = true
+            )
+            return
+        }
         _autoSetupState.value = AutoSetupState(
             isRunning = true,
             currentStepIndex = 1,
@@ -161,12 +186,18 @@ object BotServiceController {
         }
     }
 
-    suspend fun startAndAwaitReady(context: Context, timeoutMs: Long = 15_000L): Result<Unit> {
+    suspend fun startAndAwaitReady(context: Context, timeoutMs: Long = 10_000L): Result<Unit> {
+        if (SetupStateGuard.isCircuitBreakerTripped(context)) {
+            val msg = SetupStateGuard.CIRCUIT_BREAKER_MESSAGE
+            _startupError.value = msg
+            return Result.failure(IllegalStateException(msg))
+        }
         _startupError.value = null
         start(context)
-        val deadline = System.currentTimeMillis() + timeoutMs
+        val deadline = System.currentTimeMillis() + timeoutMs + 5_000L
         while (System.currentTimeMillis() < deadline) {
-            if (_serviceRunning.value && isPortListening("127.0.0.1", 3000)) {
+            if (_serviceRunning.value && isPort3000Http200Ready()) {
+                SetupStateGuard.resetStep5CrashCount(context)
                 return Result.success(Unit)
             }
             val err = _startupError.value
@@ -175,18 +206,33 @@ object BotServiceController {
             }
             delay(250L)
         }
-        val finalErr = _startupError.value
-            ?: "Bot did not start listening on 127.0.0.1:3000 within ${timeoutMs / 1000}s"
+        val tail = NodeBridge.readNodeOutputTail(context, 10)
+        val baseErr = _startupError.value
+            ?: "Bot did not respond 200 OK on 127.0.0.1:3000 within ${timeoutMs / 1000}s"
+        val finalErr = if (tail.isNotBlank() && !baseErr.contains(tail)) {
+            "$baseErr\n\nnode_output.log:\n$tail"
+        } else {
+            baseErr
+        }
         stop(context)
         return Result.failure(IllegalStateException(finalErr))
     }
 
     fun stop(context: Context) {
+        NodeEngineService.stop(context)
         val intent = Intent(context, BotService::class.java).apply {
             action = BotService.ACTION_STOP_ENGINE
         }
         runCatching { context.startService(intent) }
         _serviceRunning.value = false
+    }
+
+    fun resetEngineState(context: Context) {
+        stop(context)
+        SetupStateGuard.resetEngineState(context)
+        _startupError.value = null
+        _autoSetupState.value = AutoSetupState()
+        terminalSession.appendLocalLine("\u001B[1;32m[RESET]\u001B[0m Engine state and Step 5 crash counter cleared.")
     }
 
     fun isPortListening(host: String = "127.0.0.1", port: Int = 3000, connectTimeoutMs: Int = 250): Boolean {
@@ -197,6 +243,22 @@ object BotServiceController {
             }
         } catch (_: Throwable) {
             false
+        }
+    }
+
+    fun isPort3000Http200Ready(host: String = "127.0.0.1", port: Int = 3000): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("http://$host:$port/api/status").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 350
+                readTimeout = 450
+            }
+            conn.responseCode == HttpURLConnection.HTTP_OK
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -242,7 +304,7 @@ class BotService : Service() {
     private var tickerJob: Job? = null
     private var setupJob: Job? = null
     private var engineStartJob: Job? = null
-    private var nodeRuntimeThread: Thread? = null
+    private var logTailJob: Job? = null
     private var startTimestampMs: Long = 0L
 
     private val isUserStopped = AtomicBoolean(false)
@@ -302,7 +364,9 @@ class BotService : Service() {
             tickerJob = null
             engineStartJob?.cancel()
             engineStartJob = null
-            nodeRuntimeThread = null
+            logTailJob?.cancel()
+            logTailJob = null
+            NodeEngineService.stop(applicationContext)
             NodeBridge.stopTracking()
             releaseWakeLock()
             BotServiceController.terminalSession.finishIfRunning()
@@ -340,39 +404,72 @@ class BotService : Service() {
             }
 
             if (NodeBridge.isLibNodeAvailable(applicationContext)) {
-                runtimeStatusText = "Loading libnode.so"
-                whatsappLabel = "starting"
-                val launchResult = try {
-                    NodeBridge.startNancyBotThread(
-                        context = applicationContext,
-                        projectDir = projectDir,
-                        onOutputLine = { line ->
-                            session.appendLocalLine(line)
-                            val cleanLine = line.replace(Regex("\u001B\\[[0-9;]*m"), "")
-                            handleRuntimeOutputLine(cleanLine)
-                        },
-                        onExit = { code, err ->
-                            if (!isUserStopped.get()) {
-                                val exitMsg = "libnode.so exited (code=$code${if (err != null) ", $err" else ""})"
-                                session.appendLocalLine("\u001B[1;33m[NODE]\u001B[0m $exitMsg")
-                                failEngineStartup(exitMsg)
-                            }
-                        }
-                    )
-                } catch (t: Throwable) {
-                    Result.failure(t)
+                if (SetupStateGuard.isCircuitBreakerTripped(applicationContext)) {
+                    failEngineStartup(SetupStateGuard.CIRCUIT_BREAKER_MESSAGE)
+                    return
+                }
+                val libNodeFile = NodeBridge.findLibNodeFile(applicationContext)
+                if (libNodeFile == null || !NodeBridge.isJniBridgeAvailable(applicationContext)) {
+                    failEngineStartup("libnode.so or JNI bridge libnative-lib.so is missing in nativeLibraryDir.")
+                    return
                 }
 
-                launchResult.onSuccess { worker ->
-                    nodeRuntimeThread = worker
-                    awaitPort3000ThenPromote(
-                        runtimeLabel = "libnode.so Active",
-                        isRuntimeAlive = { worker.isAlive || NodeBridge.isNodeRuntimeRunning() }
-                    )
-                }.onFailure { err ->
-                    val errText = "${err::class.java.simpleName}: ${err.message ?: "Failed loading libnode.so"}"
-                    failEngineStartup(errText)
+                runtimeStatusText = "Pre-flight Check"
+                whatsappLabel = "starting"
+                NodeBridge.clearNodeOutputLog(applicationContext)
+                NodeBridge.appendNodeLogLine(
+                    applicationContext,
+                    "[BOOT] Verified libnode=${libNodeFile.absolutePath} (${libNodeFile.length()} bytes) | workspace=${projectDir.absolutePath}"
+                )
+                startTailingNodeOutputLog()
+
+                // 1-second diagnostic smoke test in isolated :node_diag process
+                val preflightResult = runIsolatedDiagnosticPreflight(projectDir)
+                if (preflightResult.isFailure) {
+                    val crashCount = SetupStateGuard.incrementStep5CrashCount(applicationContext)
+                    val preErr = preflightResult.exceptionOrNull()?.message ?: "libnode.so diagnostic pre-flight failed"
+                    val tail = NodeBridge.readNodeOutputTail(applicationContext, 12)
+                    val diag = if (crashCount >= SetupStateGuard.STEP5_CRASH_LIMIT) {
+                        SetupStateGuard.CIRCUIT_BREAKER_MESSAGE
+                    } else if (tail.isNotBlank()) {
+                        "$preErr\n\nnode_output.log:\n$tail"
+                    } else {
+                        preErr
+                    }
+                    failEngineStartup(diag)
+                    return
                 }
+
+                // Increment Step 5 crash counter right before starting :node; reset ONLY after 200 OK on :3000
+                val attemptCrashCount = SetupStateGuard.incrementStep5CrashCount(applicationContext)
+                runtimeStatusText = "Starting :node"
+                session.appendLocalLine(
+                    "\u001B[1;36m[NODE]\u001B[0m Launching isolated :node process (guard attempt $attemptCrashCount/${SetupStateGuard.STEP5_CRASH_LIMIT})..."
+                )
+                NodeEngineService.start(applicationContext, projectDir)
+
+                val statusFile = NodeBridge.nodeStatusFile(applicationContext)
+                var sawNodeProcessAlive = false
+                awaitPort3000ThenPromote(
+                    runtimeLabel = "libnode.so (:node)",
+                    timeoutMs = 10_000L,
+                    isRuntimeAlive = {
+                        val procAlive = isProcessRunningSuffix(":node")
+                        if (procAlive) sawNodeProcessAlive = true
+                        val statusText = runCatching {
+                            if (statusFile.exists()) statusFile.readText(Charsets.UTF_8).trim() else ""
+                        }.getOrDefault("")
+                        when {
+                            statusText.startsWith("EXITED:") -> false
+                            statusText.startsWith("RUNNING:") -> procAlive
+                            sawNodeProcessAlive -> procAlive
+                            else -> true // still starting up
+                        }
+                    },
+                    onFailureCleanup = {
+                        NodeEngineService.stop(applicationContext)
+                    }
+                )
                 return
             }
 
@@ -392,6 +489,7 @@ class BotService : Service() {
                     session.sendCommand("cd \"${projectDir.absolutePath}\" && \"${usrNode.absolutePath}\" index.js")
                     awaitPort3000ThenPromote(
                         runtimeLabel = "Node.js PTY",
+                        timeoutMs = 10_000L,
                         isRuntimeAlive = { session.state.value.isRunning }
                     )
                 }
@@ -408,13 +506,50 @@ class BotService : Service() {
         }
     }
 
+    private suspend fun runIsolatedDiagnosticPreflight(projectDir: File): Result<Unit> {
+        val preflightFile = NodeBridge.nodePreflightFile(applicationContext)
+        runCatching { preflightFile.delete() }
+        NodePreflightService.startPreflight(applicationContext, projectDir)
+        val deadline = System.currentTimeMillis() + 3_500L
+        var sawDiagProc = false
+        while (System.currentTimeMillis() < deadline && !isUserStopped.get()) {
+            val status = runCatching {
+                if (preflightFile.exists()) preflightFile.readText(Charsets.UTF_8).trim() else ""
+            }.getOrDefault("")
+            if (status == "OK") {
+                return Result.success(Unit)
+            }
+            if (status.startsWith("FAILED:")) {
+                return Result.failure(IllegalStateException(status.removePrefix("FAILED:")))
+            }
+            val diagAlive = isProcessRunningSuffix(":node_diag")
+            if (diagAlive) {
+                sawDiagProc = true
+            } else if (sawDiagProc && status == "RUNNING") {
+                return Result.failure(
+                    IllegalStateException("libnode.so diagnostic process (:node_diag) crashed before returning NODE_OK.")
+                )
+            }
+            delay(150L)
+        }
+        val finalLog = NodeBridge.readNodeOutputLog(applicationContext)
+        return if (finalLog.contains("NODE_OK")) {
+            Result.success(Unit)
+        } else {
+            Result.failure(IllegalStateException("libnode.so diagnostic smoke test timed out or crashed."))
+        }
+    }
+
     private suspend fun awaitPort3000ThenPromote(
         runtimeLabel: String,
-        isRuntimeAlive: () -> Boolean
+        timeoutMs: Long = 10_000L,
+        isRuntimeAlive: () -> Boolean,
+        onFailureCleanup: () -> Unit = {}
     ) {
-        val deadline = System.currentTimeMillis() + 15_000L
+        val deadline = System.currentTimeMillis() + timeoutMs
         while (!isUserStopped.get() && System.currentTimeMillis() < deadline) {
-            if (BotServiceController.isPortListening("127.0.0.1", 3000)) {
+            if (BotServiceController.isPort3000Http200Ready("127.0.0.1", 3000)) {
+                SetupStateGuard.resetStep5CrashCount(applicationContext)
                 isEngineActive.set(true)
                 startTimestampMs = System.currentTimeMillis()
                 runtimeStatusText = runtimeLabel
@@ -426,16 +561,97 @@ class BotService : Service() {
                 return
             }
             if (!isRuntimeAlive()) {
-                val err = BotServiceController.startupError.value
-                    ?: "Node.js runtime stopped before port 3000 started listening."
-                failEngineStartup(err)
+                onFailureCleanup()
+                delay(200L)
+                val statusText = runCatching {
+                    val f = NodeBridge.nodeStatusFile(applicationContext)
+                    if (f.exists()) f.readText(Charsets.UTF_8).trim() else ""
+                }.getOrDefault("")
+                val tail = NodeBridge.readNodeOutputTail(applicationContext, 12)
+                val crashCount = SetupStateGuard.getStep5CrashCount(applicationContext)
+                val reason = if (crashCount >= SetupStateGuard.STEP5_CRASH_LIMIT) {
+                    SetupStateGuard.CIRCUIT_BREAKER_MESSAGE
+                } else {
+                    buildString {
+                        append("Isolated :node runtime stopped before port 3000 responded 200 OK")
+                        if (statusText.startsWith("EXITED:")) {
+                            append(" (${statusText.removePrefix("EXITED:")})")
+                        }
+                        if (tail.isNotBlank()) {
+                            append("\n\nnode_output.log:\n")
+                            append(tail)
+                        }
+                    }
+                }
+                failEngineStartup(reason)
                 return
             }
             delay(250L)
         }
         if (!isUserStopped.get()) {
-            failEngineStartup("Timed out waiting for Nancy-Bot bridge on 127.0.0.1:3000.")
+            onFailureCleanup()
+            val tail = NodeBridge.readNodeOutputTail(applicationContext, 12)
+            val crashCount = SetupStateGuard.getStep5CrashCount(applicationContext)
+            val msg = if (crashCount >= SetupStateGuard.STEP5_CRASH_LIMIT) {
+                SetupStateGuard.CIRCUIT_BREAKER_MESSAGE
+            } else if (tail.isNotBlank()) {
+                "Timed out waiting for index.js on 127.0.0.1:3000 (10s).\n\nnode_output.log:\n$tail"
+            } else {
+                "Timed out waiting for Nancy-Bot bridge on 127.0.0.1:3000 (10s)."
+            }
+            failEngineStartup(msg)
         }
+    }
+
+    private fun startTailingNodeOutputLog() {
+        logTailJob?.cancel()
+        val logFile = NodeBridge.nodeOutputLogFile(applicationContext)
+        logTailJob = serviceScope.launch(Dispatchers.IO) {
+            var offset = 0L
+            val session = BotServiceController.terminalSession
+            while (isActive && !isUserStopped.get()) {
+                runCatching {
+                    if (logFile.exists()) {
+                        val len = logFile.length()
+                        if (len < offset) offset = 0L
+                        if (len > offset) {
+                            RandomAccessFile(logFile, "r").use { raf ->
+                                raf.seek(offset)
+                                val delta = ByteArray((len - offset).toInt().coerceAtMost(65_536))
+                                val read = raf.read(delta)
+                                if (read > 0) {
+                                    offset += read
+                                    val chunk = String(delta, 0, read, Charsets.UTF_8)
+                                    chunk.lineSequence().forEach { rawLine ->
+                                        val line = rawLine.trimEnd('\r')
+                                        if (line.isNotEmpty()) {
+                                            session.appendLocalLine(line)
+                                            val clean = line.replace(Regex("\u001B\\[[0-9;]*m"), "")
+                                            handleRuntimeOutputLine(clean)
+                                            val level = when {
+                                                clean.contains("FATAL", ignoreCase = true) ||
+                                                    clean.contains("ERROR", ignoreCase = true) -> LogLevel.ERROR
+                                                clean.contains("WARN", ignoreCase = true) -> LogLevel.WARN
+                                                else -> LogLevel.INFO
+                                            }
+                                            BotServiceController.onAutoSetupLog?.invoke(level, "NODE", clean)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                delay(200L)
+            }
+        }
+    }
+
+    private fun isProcessRunningSuffix(suffix: String): Boolean {
+        return runCatching {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            am?.runningAppProcesses?.any { it.processName.endsWith(suffix) } == true
+        }.getOrDefault(false)
     }
 
     private fun failEngineStartup(reason: String) {
@@ -446,6 +662,8 @@ class BotService : Service() {
         whatsappLabel = "error"
         tickerJob?.cancel()
         tickerJob = null
+        logTailJob?.cancel()
+        logTailJob = null
         releaseWakeLock()
         BotServiceController.terminalSession.appendLocalLine("\u001B[1;31m[ERROR]\u001B[0m $reason")
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -492,7 +710,9 @@ class BotService : Service() {
         engineStartJob = null
         tickerJob?.cancel()
         tickerJob = null
-        nodeRuntimeThread = null
+        logTailJob?.cancel()
+        logTailJob = null
+        NodeEngineService.stop(applicationContext)
         NodeBridge.stopTracking()
         BotServiceController.terminalSession.onOutputLine = null
         BotServiceController.terminalSession.finishIfRunning()
@@ -619,6 +839,7 @@ class BotService : Service() {
         setupJob?.cancel()
         engineStartJob?.cancel()
         tickerJob?.cancel()
+        logTailJob?.cancel()
         releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()

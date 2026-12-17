@@ -98,7 +98,8 @@ data class BotUiState(
     val isBatteryExempt: Boolean = false,
     val lastCrashLog: String? = null,
     val appUpdateState: AppUpdateState = AppUpdateState(),
-    val pendingInstallPermissionPrompt: Boolean = false
+    val pendingInstallPermissionPrompt: Boolean = false,
+    val nodeLogDialogContent: String? = null
 )
 
 class BotViewModel(application: Application) : AndroidViewModel(application) {
@@ -596,6 +597,34 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
         val app = getApplication<Application>()
         if (BotServiceController.autoSetupState.value.isRunning) return
         BotServiceController.startAutoSetup(app)
+    }
+
+    fun openNodeLogViewer() {
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            val content = NodeBridge.readNodeOutputLog(app).ifBlank {
+                "No native output recorded yet at ${NodeBridge.nodeOutputLogFile(app).absolutePath}.\nStart Nancy-Bot or run Auto Setup Step 5/5 to capture stdout/stderr."
+            }
+            _uiState.update { it.copy(nodeLogDialogContent = content) }
+        }
+    }
+
+    fun dismissNodeLogViewer() {
+        _uiState.update { it.copy(nodeLogDialogContent = null) }
+    }
+
+    fun resetEngineState() {
+        val app = getApplication<Application>()
+        BotServiceController.resetEngineState(app)
+        val stats = BotSetupManager.readStorageStats(app)
+        _uiState.update {
+            it.copy(
+                autoSetupState = AutoSetupState(),
+                storageStats = stats,
+                nodeLogDialogContent = null
+            )
+        }
+        showFeedback("Engine state & crash counter reset")
     }
 
     fun dismissCrashLog() {

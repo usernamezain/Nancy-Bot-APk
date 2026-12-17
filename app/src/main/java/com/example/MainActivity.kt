@@ -348,7 +348,10 @@ fun BotEngineApp(
                                 onAutoUpdate = viewModel::startAutoUpdate,
                                 onInstallDownloadedApk = viewModel::installDownloadedApk,
                                 onRefreshInstallPermission = viewModel::refreshInstallPermissionState,
-                                onConsumeInstallPermissionPrompt = viewModel::consumeInstallPermissionPrompt
+                                onConsumeInstallPermissionPrompt = viewModel::consumeInstallPermissionPrompt,
+                                onViewNodeLog = viewModel::openNodeLogViewer,
+                                onResetEngineState = viewModel::resetEngineState,
+                                onDismissNodeLogDialog = viewModel::dismissNodeLogViewer
                             )
                         }
                         composable(ROUTE_TOGGLES) {

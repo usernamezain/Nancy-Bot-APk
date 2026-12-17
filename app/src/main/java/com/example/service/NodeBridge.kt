@@ -20,6 +20,43 @@ object NodeBridge {
     @Volatile
     private var activeThread: Thread? = null
 
+    fun nodeOutputLogFile(context: Context): File =
+        File(CrashLogger.logsDir(context), "node_output.log")
+
+    fun nodeStatusFile(context: Context): File =
+        File(CrashLogger.logsDir(context), "node_engine_status.txt")
+
+    fun nodePreflightFile(context: Context): File =
+        File(CrashLogger.logsDir(context), "node_preflight_status.txt")
+
+    fun readNodeOutputLog(context: Context): String {
+        val logFile = nodeOutputLogFile(context)
+        if (!logFile.exists() || !logFile.isFile) return ""
+        return runCatching { logFile.readText(Charsets.UTF_8) }.getOrDefault("")
+    }
+
+    fun readNodeOutputTail(context: Context, maxLines: Int = 25): String {
+        val full = readNodeOutputLog(context).trim()
+        if (full.isEmpty()) return ""
+        return full.lineSequence().toList().takeLast(maxLines).joinToString("\n")
+    }
+
+    fun appendNodeLogLine(context: Context, line: String) {
+        runCatching {
+            val file = nodeOutputLogFile(context)
+            file.parentFile?.mkdirs()
+            file.appendText(line.trimEnd() + "\n", Charsets.UTF_8)
+        }
+    }
+
+    fun clearNodeOutputLog(context: Context) {
+        runCatching {
+            val file = nodeOutputLogFile(context)
+            file.parentFile?.mkdirs()
+            file.writeText("", Charsets.UTF_8)
+        }
+    }
+
     fun isLibNodePresentInDir(nativeLibDir: File?): Boolean {
         if (nativeLibDir == null) return false
         val soFile = File(nativeLibDir, LIBNODE_SO_NAME)
@@ -29,7 +66,13 @@ object NodeBridge {
     fun findLibNodeFile(context: Context): File? {
         val dirPath = context.applicationInfo?.nativeLibraryDir ?: return null
         val soFile = File(dirPath, LIBNODE_SO_NAME)
-        return if (soFile.exists() && soFile.isFile) soFile else null
+        return if (soFile.exists() && soFile.isFile && soFile.length() > 0L) soFile else null
+    }
+
+    fun findJniBridgeFile(context: Context): File? {
+        val dirPath = context.applicationInfo?.nativeLibraryDir ?: return null
+        val soFile = File(dirPath, NATIVE_BRIDGE_SO_NAME)
+        return if (soFile.exists() && soFile.isFile && soFile.length() > 0L) soFile else null
     }
 
     fun isLibNodeAvailable(context: Context): Boolean {
@@ -40,14 +83,17 @@ object NodeBridge {
     }
 
     fun isJniBridgeAvailable(context: Context): Boolean {
-        val dirPath = context.applicationInfo?.nativeLibraryDir
-        if (!dirPath.isNullOrBlank() && File(dirPath, NATIVE_BRIDGE_SO_NAME).exists()) {
+        if (findJniBridgeFile(context) != null) {
             return true
         }
         return tryLoadLibrary("native-lib", jniBridgeLoaded)
     }
 
     fun isNodeRuntimeRunning(): Boolean = runtimeRunning.get()
+
+    internal fun setNodeRuntimeRunning(running: Boolean) {
+        runtimeRunning.set(running)
+    }
 
     @JvmStatic
     fun onNativeOutputBytes(bytes: ByteArray) {
@@ -61,7 +107,99 @@ object NodeBridge {
     private external fun nativeSetEnv(key: String, value: String)
 
     @JvmStatic
+    private external fun nativeChdir(path: String): Int
+
+    @JvmStatic
+    private external fun nativeSetLogFile(path: String): Boolean
+
+    @JvmStatic
+    private external fun nativeInstallCrashSignalHandlers()
+
+    @JvmStatic
     private external fun nativeStartNodeWithArguments(arguments: Array<String>): Int
+
+    /**
+     * Verifies native libraries, working directory, and entry script, configures
+     * HOME/PREFIX/TMPDIR/NODE_PATH, redirects stdout/stderr to filesDir/logs/node_output.log,
+     * and invokes libnode.so synchronously (intended to run inside an isolated :node / :node_diag process).
+     */
+    fun runNodeSynchronously(
+        context: Context,
+        projectDir: File,
+        arguments: Array<String>,
+        requireEntryScript: Boolean = true,
+        onOutputLine: (String) -> Unit = {}
+    ): Result<Int> {
+        val libNodeFile = findLibNodeFile(context)
+        if (!isLibNodeAvailable(context)) {
+            val msg = "Native libnode.so is missing (checked ${context.applicationInfo?.nativeLibraryDir ?: "null"})"
+            appendNodeLogLine(context, "[ERROR] $msg")
+            return Result.failure(IllegalStateException(msg))
+        }
+        if (!projectDir.exists() || !projectDir.isDirectory) {
+            val msg = "Bot working directory missing: ${projectDir.absolutePath}"
+            appendNodeLogLine(context, "[ERROR] $msg")
+            return Result.failure(IllegalStateException(msg))
+        }
+        if (requireEntryScript) {
+            val entryScript = File(projectDir, "index.js")
+            if (!entryScript.exists() || !entryScript.isFile) {
+                val msg = "Entry script missing: ${entryScript.absolutePath}"
+                appendNodeLogLine(context, "[ERROR] $msg")
+                return Result.failure(IllegalStateException(msg))
+            }
+        }
+        if (!tryLoadLibrary("node", nodeLoaded)) {
+            val msg = "Failed to load libnode.so via System.loadLibrary(\"node\")"
+            appendNodeLogLine(context, "[ERROR] $msg")
+            return Result.failure(UnsatisfiedLinkError(msg))
+        }
+        if (!tryLoadLibrary("native-lib", jniBridgeLoaded)) {
+            val msg = "libnode.so found, but JNI launcher libnative-lib.so is missing."
+            appendNodeLogLine(context, "[ERROR] $msg")
+            return Result.failure(UnsatisfiedLinkError(msg))
+        }
+
+        val tmpDir = File(projectDir, ".tmp").apply { mkdirs() }
+        val modulesDir = File(projectDir, "node_modules")
+        val logFile = nodeOutputLogFile(context)
+        logFile.parentFile?.mkdirs()
+
+        outputListener = onOutputLine
+        runtimeRunning.set(true)
+        return try {
+            nativeSetEnv("HOME", projectDir.absolutePath)
+            nativeSetEnv("PREFIX", projectDir.absolutePath)
+            nativeSetEnv("TMPDIR", tmpDir.absolutePath)
+            nativeSetEnv("NODE_PATH", modulesDir.absolutePath)
+            nativeSetEnv("BOTENGINE_WORKSPACE", projectDir.absolutePath)
+            nativeSetEnv("BOT_DIR", projectDir.absolutePath)
+            nativeSetEnv("NODE_ENV", "production")
+
+            val chdirRes = nativeChdir(projectDir.absolutePath)
+            if (chdirRes != 0) {
+                val msg = "chdir(${projectDir.absolutePath}) failed with errno=${-chdirRes}"
+                appendNodeLogLine(context, "[ERROR] $msg")
+                return Result.failure(IllegalStateException(msg))
+            }
+
+            nativeSetLogFile(logFile.absolutePath)
+            nativeInstallCrashSignalHandlers()
+
+            val diagMsg = "[NODE] CWD=${projectDir.absolutePath} | libnode=${libNodeFile?.absolutePath ?: "system"} | args=${arguments.joinToString(" ")}"
+            appendNodeLogLine(context, diagMsg)
+            onOutputLine(diagMsg)
+
+            val code = nativeStartNodeWithArguments(arguments)
+            Result.success(code)
+        } catch (t: Throwable) {
+            appendNodeLogLine(context, "[ERROR] ${t::class.java.simpleName}: ${t.message}")
+            Result.failure(t)
+        } finally {
+            runtimeRunning.set(false)
+            outputListener = null
+        }
+    }
 
     fun startNancyBotThread(
         context: Context,
@@ -76,58 +214,29 @@ object NodeBridge {
         if (!isLibNodeAvailable(context)) {
             return Result.failure(IllegalStateException("Native libnode.so is not packaged in this build"))
         }
-        if (!tryLoadLibrary("node", nodeLoaded)) {
-            return Result.failure(UnsatisfiedLinkError("Failed to load libnode.so via System.loadLibrary(\"node\")"))
-        }
-        if (!tryLoadLibrary("native-lib", jniBridgeLoaded)) {
+        if (!isJniBridgeAvailable(context)) {
             return Result.failure(
-                UnsatisfiedLinkError(
-                    "libnode.so found, but JNI launcher libnative-lib.so is missing (rebuild with Android NDK/CMake enabled)."
-                )
+                UnsatisfiedLinkError("libnode.so found, but JNI launcher libnative-lib.so is missing.")
             )
         }
-
         if (runtimeRunning.get() && activeThread?.isAlive == true) {
             outputListener = onOutputLine
-            onOutputLine("\u001B[90m[NODE]\u001B[0m Embedded libnode.so runtime already active on ${activeThread?.name}")
             return Result.success(activeThread!!)
         }
 
-        outputListener = onOutputLine
-        val usrDir = TermuxBootstrapInstaller.getUsrDir(context)
-        val tmpDir = File(context.cacheDir, "node-tmp").apply { mkdirs() }
-        val modulesDir = File(projectDir, "node_modules")
-
         val worker = Thread({
-            runtimeRunning.set(true)
-            var exitCode = -1
-            var failureMessage: String? = null
-            try {
-                nativeSetEnv("HOME", context.filesDir.absolutePath)
-                nativeSetEnv("PREFIX", usrDir.absolutePath)
-                nativeSetEnv("TMPDIR", tmpDir.absolutePath)
-                nativeSetEnv("NODE_PATH", modulesDir.absolutePath)
-                nativeSetEnv("BOTENGINE_WORKSPACE", projectDir.absolutePath)
-                nativeSetEnv("BOT_DIR", projectDir.absolutePath)
-                nativeSetEnv("NODE_ENV", "production")
-
-                onOutputLine("\u001B[1;32m$LIBNODE_DETECTED_LOG\u001B[0m")
-                onOutputLine(
-                    "\u001B[1;36m[NODE]\u001B[0m Launching ${entryScript.absolutePath} on ${Thread.currentThread().name}..."
-                )
-                exitCode = nativeStartNodeWithArguments(arrayOf("node", entryScript.absolutePath))
-            } catch (t: Throwable) {
-                failureMessage = t.message ?: t::class.java.simpleName
-                onOutputLine("\u001B[1;31m[ERROR]\u001B[0m libnode.so runtime error: $failureMessage")
-            } finally {
-                runtimeRunning.set(false)
-                onExit(exitCode, failureMessage)
-            }
+            val res = runNodeSynchronously(
+                context = context,
+                projectDir = projectDir,
+                arguments = arrayOf("node", entryScript.absolutePath),
+                requireEntryScript = true,
+                onOutputLine = onOutputLine
+            )
+            onExit(res.getOrDefault(-1), res.exceptionOrNull()?.message)
         }, "BotEngine-LibNode-Runtime").apply {
             isDaemon = false
             start()
         }
-
         activeThread = worker
         return Result.success(worker)
     }
