@@ -130,6 +130,7 @@ fun DashboardScreen(
     onOpenStorage: () -> Unit,
     onOpenEnvEditor: () -> Unit,
     onOpenConsole: () -> Unit,
+    onDismissCrashLog: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -249,6 +250,109 @@ fun DashboardScreen(
                     }
                 }
             )
+        }
+
+        val crashLog = state.lastCrashLog
+        if (!crashLog.isNullOrBlank()) {
+            item {
+                var copiedCrash by remember(crashLog) { mutableStateOf(false) }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = BotCardElevated,
+                    border = BorderStroke(1.dp, LogErrorColor.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("crash_log_recovery_card")
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Warning,
+                                    contentDescription = "Crash detected",
+                                    tint = LogErrorColor,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "PREVIOUS CRASH LOG SAVED",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = LogErrorColor,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = crashLog.lineSequence().take(5).joinToString("\n"),
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = BotWhite,
+                            maxLines = 5,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    clipboardManager.setText(AnnotatedString(crashLog))
+                                    copiedCrash = true
+                                    onCopyText(crashLog, "Copied crash log")
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("copy_crash_log_button"),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (copiedCrash) BotLime.copy(alpha = 0.7f) else LogErrorColor.copy(alpha = 0.65f)
+                                ),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = BotBlack,
+                                    contentColor = if (copiedCrash) BotLime else LogErrorColor
+                                )
+                            ) {
+                                Icon(
+                                    imageVector = if (copiedCrash) Icons.Filled.Check else Icons.Filled.ContentCopy,
+                                    contentDescription = "Copy Crash Log",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (copiedCrash) "Copied!" else "Copy Crash Log",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onDismissCrashLog,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("dismiss_crash_log_button"),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, BotBorder),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = BotBlack,
+                                    contentColor = BotTextSecondary
+                                )
+                            ) {
+                                Text("Dismiss", style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Dual-Mode Switcher + Live Storage Readout Badge
@@ -422,7 +526,11 @@ fun DashboardScreen(
                             Icon(Icons.Filled.Bolt, contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Auto Setup & Start",
+                                text = if (autoSetup.canResume || autoSetup.errorMessage != null) {
+                                    "Resume / Retry Setup"
+                                } else {
+                                    "Auto Setup & Start"
+                                },
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.Bold
                             )

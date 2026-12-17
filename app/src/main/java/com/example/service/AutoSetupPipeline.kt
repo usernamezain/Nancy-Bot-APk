@@ -1,9 +1,12 @@
 package com.example.service
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.example.model.AutoSetupState
 import com.example.model.LogLevel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedReader
@@ -17,6 +20,91 @@ sealed class NodePreflightResult {
     data class Ready(val version: String) : NodePreflightResult()
     data class GlibcMismatch(val diagnostic: String) : NodePreflightResult()
     data class Failed(val reason: String) : NodePreflightResult()
+}
+
+object SetupStateGuard {
+    private const val PREFS_NAME = "bot_engine_prefs"
+    const val KEY_SETUP_IN_PROGRESS = "setup_in_progress"
+    const val KEY_LAST_COMPLETED_STEP = "last_completed_step"
+    const val KEY_LAST_SETUP_ERROR = "last_setup_error"
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun isSetupInProgress(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SETUP_IN_PROGRESS, false)
+
+    fun getLastCompletedStep(context: Context): Int =
+        prefs(context).getInt(KEY_LAST_COMPLETED_STEP, 0)
+
+    fun markSetupStarted(context: Context) {
+        prefs(context).edit()
+            .putBoolean(KEY_SETUP_IN_PROGRESS, true)
+            .remove(KEY_LAST_SETUP_ERROR)
+            .apply()
+    }
+
+    fun markStepCompleted(context: Context, stepIndex: Int) {
+        prefs(context).edit()
+            .putInt(KEY_LAST_COMPLETED_STEP, stepIndex.coerceIn(0, 5))
+            .apply()
+    }
+
+    fun markSetupFailed(context: Context, failedStepIndex: Int, errorMessage: String) {
+        val lastGood = (failedStepIndex - 1).coerceIn(0, 4)
+        prefs(context).edit()
+            .putBoolean(KEY_SETUP_IN_PROGRESS, false)
+            .putInt(KEY_LAST_COMPLETED_STEP, lastGood)
+            .putString(KEY_LAST_SETUP_ERROR, errorMessage)
+            .apply()
+    }
+
+    fun markSetupFinished(context: Context) {
+        prefs(context).edit()
+            .putBoolean(KEY_SETUP_IN_PROGRESS, false)
+            .putInt(KEY_LAST_COMPLETED_STEP, 5)
+            .remove(KEY_LAST_SETUP_ERROR)
+            .apply()
+    }
+
+    fun recoverIfInterrupted(context: Context): AutoSetupState? {
+        val sp = prefs(context)
+        val inProgress = sp.getBoolean(KEY_SETUP_IN_PROGRESS, false)
+        val lastStep = sp.getInt(KEY_LAST_COMPLETED_STEP, 0)
+        val lastErr = sp.getString(KEY_LAST_SETUP_ERROR, null)
+        return recoverFromValues(
+            inProgress = inProgress,
+            lastCompletedStep = lastStep,
+            lastError = lastErr,
+            crashFallback = CrashLogger.readLastCrashLog(context)?.lineSequence()?.take(4)?.joinToString(" | ")
+        )?.also {
+            sp.edit().putBoolean(KEY_SETUP_IN_PROGRESS, false).apply()
+        }
+    }
+
+    internal fun recoverFromValues(
+        inProgress: Boolean,
+        lastCompletedStep: Int,
+        lastError: String?,
+        crashFallback: String?
+    ): AutoSetupState? {
+        if (!inProgress && lastError.isNullOrBlank()) return null
+        val stepNum = (lastCompletedStep + 1).coerceIn(1, 5)
+        val resolvedError = when {
+            !lastError.isNullOrBlank() -> lastError
+            !crashFallback.isNullOrBlank() -> crashFallback
+            else -> "Setup was interrupted during Step $stepNum/5. Tap Resume / Retry Setup to continue cleanly."
+        }
+        return AutoSetupState(
+            isRunning = false,
+            currentStepIndex = lastCompletedStep.coerceIn(0, 5),
+            totalSteps = 5,
+            stepLabel = "Interrupted at Step $stepNum/5",
+            progress = (lastCompletedStep.coerceIn(0, 4) / 5f),
+            errorMessage = resolvedError,
+            canResume = true
+        )
+    }
 }
 
 object AutoSetupPipeline {
@@ -119,12 +207,12 @@ object AutoSetupPipeline {
                 val msg = "node -v exited with $code${if (out.isNotBlank()) ": $out" else ""}"
                 NodePreflightResult.Failed(msg)
             }
-        } catch (e: IOException) {
-            if (isError2OrGlibcMismatch(e.message)) {
+        } catch (t: Throwable) {
+            if (isError2OrGlibcMismatch(t.message)) {
                 onTerminalLine("\u001B[1;33m$GLIBC_MISMATCH_WARN\u001B[0m")
                 NodePreflightResult.GlibcMismatch(GLIBC_MISMATCH_WARN)
             } else {
-                NodePreflightResult.Failed(e.message ?: "Failed executing node -v")
+                NodePreflightResult.Failed(t.message ?: "Failed executing node -v")
             }
         }
     }
@@ -134,7 +222,7 @@ object AutoSetupPipeline {
         onState: (AutoSetupState) -> Unit,
         onTerminalLine: (String) -> Unit,
         onLog: (LogLevel, String, String) -> Unit
-    ): Result<AutoSetupState> {
+    ): Result<AutoSetupState> = withContext(Dispatchers.IO) {
         if (!TermuxBootstrapInstaller.isArm64Device()) {
             onTerminalLine("\u001B[1;33m[PREVIEW]\u001B[0m $PREVIEW_MODE_NOTICE")
             onLog(LogLevel.WARN, "AUTO_SETUP", PREVIEW_MODE_NOTICE)
@@ -145,69 +233,102 @@ object AutoSetupPipeline {
                 stepLabel = "",
                 progress = 0f,
                 previewNotice = PREVIEW_MODE_NOTICE,
-                errorMessage = null
+                errorMessage = null,
+                canResume = false
             )
             onState(previewState)
-            return Result.success(previewState)
+            return@withContext Result.success(previewState)
         }
 
-        val usrDir = TermuxBootstrapInstaller.getUsrDir(context)
-        val homeDir = context.filesDir
-        val nancyDir = File(homeDir, "nancy-bot")
-        val hasBundledLibNode = BotSetupManager.hasBundledLibNode(context)
-        val stepsAllCompletedBefore = hasBootstrapBinaries(usrDir) &&
-            (hasBundledLibNode || hasToolchainPackages(usrDir)) &&
-            hasClonedBot(nancyDir) &&
-            hasNodeModules(nancyDir)
+        val appContext = context.applicationContext
+        val usrDir = TermuxBootstrapInstaller.getUsrDir(appContext)
+        val homeDir = appContext.filesDir
+        SetupStateGuard.markSetupStarted(appContext)
 
-        if (!stepsAllCompletedBefore) {
-            BotServiceController.ensureForegroundShell(context)
+        var activeStepIndex = 1
+        var activeStepName = "Environment Prep"
+        var activeProgress = 0.15f
+
+        fun failPipeline(stepIdx: Int, stepTitle: String, progress: Float, t: Throwable): Result<AutoSetupState> {
+            val detail = "${t::class.java.simpleName}: ${t.message ?: "Unknown setup error"}"
+            CrashLogger.recordSetupCrash(appContext, stepIdx, stepTitle, t)
+            SetupStateGuard.markSetupFailed(appContext, stepIdx, detail)
+            onTerminalLine("\u001B[1;31m[CRASH_GUARD]\u001B[0m Step $stepIdx/5 ($stepTitle) failed: $detail")
+            onLog(LogLevel.ERROR, "AUTO_$stepIdx", detail)
+            val failed = AutoSetupState(
+                isRunning = false,
+                currentStepIndex = stepIdx,
+                totalSteps = 5,
+                stepLabel = "Step $stepIdx/5 Failed: $stepTitle",
+                progress = progress,
+                errorMessage = detail,
+                canResume = true
+            )
+            onState(failed)
+            return Result.failure(t)
         }
 
         try {
-            // ── Step 1: Termux Bootstrap (arm64-v8a) ─────────────────────────────
+            val hasBundledLibNode = BotSetupManager.hasBundledLibNode(appContext)
+
+            // ── Step 1: Bootstrap / Native Environment Check ─────────────────────
+            activeStepIndex = 1
+            activeStepName = "Bootstrap Environment"
+            activeProgress = 0.15f
             onState(
                 AutoSetupState(
                     isRunning = true,
                     currentStepIndex = 1,
                     totalSteps = 5,
-                    stepLabel = "Step 1/5: Checking Termux bootstrap (arm64-v8a)...",
+                    stepLabel = if (hasBundledLibNode) {
+                        "Step 1/5: Preparing native Bionic workspace..."
+                    } else {
+                        "Step 1/5: Checking Termux bootstrap (arm64-v8a)..."
+                    },
                     progress = 0.15f
                 )
             )
-            val bashMissing = !File(usrDir, "bin/bash").exists()
-            if (bashMissing) {
-                onTerminalLine("\u001B[1;32m[AUTO 1/5]\u001B[0m Termux bootstrap missing — downloading arm64-v8a bootstrap...")
-                retryStep(
-                    stepName = "Termux bootstrap download",
-                    onTerminalLine = onTerminalLine,
-                    onLog = onLog
-                ) {
-                    TermuxBootstrapInstaller.installBootstrap(context) { line ->
-                        onTerminalLine(line)
+            try {
+                if (hasBundledLibNode) {
+                    File(usrDir, "tmp").mkdirs()
+                    homeDir.mkdirs()
+                    TermuxBootstrapInstaller.ensureWorkspaceAlias(appContext)
+                    onTerminalLine("\u001B[1;32m${NodeBridge.LIBNODE_DETECTED_LOG}\u001B[0m")
+                    onTerminalLine("\u001B[90m[AUTO 1/5] Bundled libnode.so active — skipping 100MB Termux bootstrap archive\u001B[0m")
+                    onLog(LogLevel.INFO, "AUTO_1", "Bundled libnode.so detected — skipped heavy bootstrap download")
+                } else {
+                    val bashMissing = !hasBootstrapBinaries(usrDir)
+                    if (bashMissing) {
+                        onTerminalLine("\u001B[1;32m[AUTO 1/5]\u001B[0m Termux bootstrap missing — downloading arm64-v8a bootstrap...")
+                        retryStep(
+                            stepName = "Termux bootstrap download",
+                            onTerminalLine = onTerminalLine,
+                            onLog = onLog
+                        ) {
+                            TermuxBootstrapInstaller.installBootstrap(appContext) { line ->
+                                onTerminalLine(line)
+                            }
+                        }.getOrElse { err ->
+                            return@withContext failPipeline(1, "Bootstrap", 0.15f, err)
+                        }
+                        BotServiceController.terminalSession.finishIfRunning()
+                        BotServiceController.ensureShellStarted(appContext)
+                    } else {
+                        TermuxBootstrapInstaller.chmod755Binaries(usrDir)
+                        TermuxBootstrapInstaller.patchAllPrefixes(appContext, usrDir)
+                        onTerminalLine("\u001B[90m[AUTO 1/5] Termux bootstrap present in filesDir/usr (skipping zip download)\u001B[0m")
+                        onLog(LogLevel.SETUP, "AUTO_1", "Termux bootstrap present")
                     }
-                }.getOrElse { err ->
-                    val failed = AutoSetupState(
-                        isRunning = false,
-                        currentStepIndex = 1,
-                        totalSteps = 5,
-                        stepLabel = "Step 1/5 Failed: Bootstrap",
-                        progress = 0.15f,
-                        errorMessage = err.message ?: "Termux bootstrap install failed"
-                    )
-                    onState(failed)
-                    return Result.failure(err)
                 }
-                BotServiceController.terminalSession.finishIfRunning()
-                BotServiceController.ensureShellStarted(context)
-            } else {
-                TermuxBootstrapInstaller.chmod755Binaries(usrDir)
-                TermuxBootstrapInstaller.patchAllPrefixes(context, usrDir)
-                onTerminalLine("\u001B[90m[AUTO 1/5] Termux bootstrap present in filesDir/usr (skipping zip download)\u001B[0m")
-                onLog(LogLevel.SETUP, "AUTO_1", "Termux bootstrap present")
+                SetupStateGuard.markStepCompleted(appContext, 1)
+            } catch (t: Throwable) {
+                return@withContext failPipeline(1, "Bootstrap", 0.15f, t)
             }
 
             // ── Step 2: Native libnode.so Check or Standalone Node.js ARM64 Fallback ──
+            activeStepIndex = 2
+            activeStepName = "Node.js Runtime"
+            activeProgress = 0.40f
             onState(
                 AutoSetupState(
                     isRunning = true,
@@ -221,50 +342,48 @@ object AutoSetupPipeline {
                     progress = 0.40f
                 )
             )
-            // Clean up any legacy nested node-v* folder from older extractors
-            usrDir.listFiles()?.filter { it.isDirectory && it.name.startsWith("node-v") }?.forEach {
-                it.deleteRecursively()
-            }
-            if (shouldSkipGlibcNodeDownload(hasBundledLibNode)) {
-                val libNodePath = BotSetupManager.getLibNodePath(context) ?: "System.loadLibrary(\"node\")"
-                onTerminalLine("\u001B[1;32m${NodeBridge.LIBNODE_DETECTED_LOG}\u001B[0m")
-                onTerminalLine("\u001B[90m[AUTO 2/5] Skipping glibc nodejs.org download — using $libNodePath\u001B[0m")
-                onLog(LogLevel.INFO, "AUTO_2", NodeBridge.LIBNODE_DETECTED_LOG)
-            } else {
-                val nodeBin = File(usrDir, "bin/node")
-                if (!nodeBin.exists()) {
-                    onTerminalLine("\u001B[1;32m[AUTO 2/5]\u001B[0m Downloading standalone Node.js v20.11.0 (arm64)...")
-                    onLog(LogLevel.SETUP, "AUTO_2", "Downloading standalone Node.js archive")
-                    retryStep(
-                        stepName = "Node.js standalone download",
-                        onTerminalLine = onTerminalLine,
-                        onLog = onLog
-                    ) {
-                        downloadAndExtractNode(usrDir, onTerminalLine)
-                    }.getOrElse { err ->
-                        val failed = AutoSetupState(
-                            isRunning = false,
-                            currentStepIndex = 2,
-                            totalSteps = 5,
-                            stepLabel = "Step 2/5 Failed: Node.js runtime",
-                            progress = 0.40f,
-                            errorMessage = err.message ?: "Node.js download failed"
-                        )
-                        onState(failed)
-                        return Result.failure(err)
-                    }
-                } else {
-                    TermuxBootstrapInstaller.chmod755Binaries(usrDir)
-                    nodeBin.setExecutable(true, false)
-                    onTerminalLine("\u001B[90m[AUTO 2/5] Node.js binary present at usr/bin/node (skipping download)\u001B[0m")
-                    onLog(LogLevel.SETUP, "AUTO_2", "Node.js already present")
+            try {
+                usrDir.listFiles()?.filter { it.isDirectory && it.name.startsWith("node-v") }?.forEach {
+                    it.deleteRecursively()
                 }
-                onTerminalLine(
-                    "\u001B[1;36m[NODE]\u001B[0m node.exists()=${nodeBin.exists()} | length=${nodeBin.length()} | canExecute()=${nodeBin.canExecute()}"
-                )
+                if (shouldSkipGlibcNodeDownload(hasBundledLibNode)) {
+                    val libNodePath = BotSetupManager.getLibNodePath(appContext) ?: "System.loadLibrary(\"node\")"
+                    onTerminalLine("\u001B[1;32m${NodeBridge.LIBNODE_DETECTED_LOG}\u001B[0m")
+                    onTerminalLine("\u001B[90m[AUTO 2/5] Skipping glibc nodejs.org download — using $libNodePath\u001B[0m")
+                    onLog(LogLevel.INFO, "AUTO_2", NodeBridge.LIBNODE_DETECTED_LOG)
+                } else {
+                    val nodeBin = File(usrDir, "bin/node")
+                    if (!nodeBin.exists()) {
+                        onTerminalLine("\u001B[1;32m[AUTO 2/5]\u001B[0m Downloading standalone Node.js v20.11.0 (arm64)...")
+                        onLog(LogLevel.SETUP, "AUTO_2", "Downloading standalone Node.js archive")
+                        retryStep(
+                            stepName = "Node.js standalone download",
+                            onTerminalLine = onTerminalLine,
+                            onLog = onLog
+                        ) {
+                            downloadAndExtractNode(usrDir, onTerminalLine)
+                        }.getOrElse { err ->
+                            return@withContext failPipeline(2, "Node.js runtime", 0.40f, err)
+                        }
+                    } else {
+                        TermuxBootstrapInstaller.chmod755Binaries(usrDir)
+                        nodeBin.setExecutable(true, false)
+                        onTerminalLine("\u001B[90m[AUTO 2/5] Node.js binary present at usr/bin/node (skipping download)\u001B[0m")
+                        onLog(LogLevel.SETUP, "AUTO_2", "Node.js already present")
+                    }
+                    onTerminalLine(
+                        "\u001B[1;36m[NODE]\u001B[0m node.exists()=${nodeBin.exists()} | length=${nodeBin.length()} | canExecute()=${nodeBin.canExecute()}"
+                    )
+                }
+                SetupStateGuard.markStepCompleted(appContext, 2)
+            } catch (t: Throwable) {
+                return@withContext failPipeline(2, "Node.js runtime", 0.40f, t)
             }
 
             // ── Step 3: Pure-Kotlin GitHub Zip Clone Nancy-Bot ───────────────────
+            activeStepIndex = 3
+            activeStepName = "Nancy-Bot Clone"
+            activeProgress = 0.65f
             onState(
                 AutoSetupState(
                     isRunning = true,
@@ -274,41 +393,43 @@ object AutoSetupPipeline {
                     progress = 0.65f
                 )
             )
-            var activeBotDir = BotSetupManager.getBotDir(context)
-            if (!hasClonedBot(activeBotDir)) {
-                onTerminalLine("\u001B[1;32m[AUTO 3/5]\u001B[0m Downloading Nancy-Bot repository via pure-Kotlin GitHub zip...")
-                onLog(LogLevel.SETUP, "AUTO_3", "Downloading $NANCY_REPO_URL")
-                retryStep(
-                    stepName = "Nancy-Bot zip clone",
-                    onTerminalLine = onTerminalLine,
-                    onLog = onLog
-                ) {
-                    BotSetupManager.runLazySetupInApp(context) { lvl, tag, msg ->
-                        onTerminalLine("[$tag] $msg")
+            var activeBotDir = BotSetupManager.getBotDir(appContext)
+            try {
+                if (!BotSetupManager.isNancyWorkspaceValid(activeBotDir)) {
+                    onTerminalLine("\u001B[1;32m[AUTO 3/5]\u001B[0m Downloading Nancy-Bot repository via pure-Kotlin GitHub zip...")
+                    onLog(LogLevel.SETUP, "AUTO_3", "Downloading $NANCY_REPO_URL")
+                    retryStep(
+                        stepName = "Nancy-Bot zip clone",
+                        onTerminalLine = onTerminalLine,
+                        onLog = onLog
+                    ) {
+                        BotSetupManager.downloadNancyBot(appContext) { lvl, tag, msg ->
+                            onTerminalLine("[$tag] $msg")
+                            onLog(lvl, tag, msg)
+                        }
+                    }.getOrElse { err ->
+                        return@withContext failPipeline(3, "Nancy-Bot clone", 0.65f, err)
+                    }
+                    activeBotDir = BotSetupManager.getBotDir(appContext)
+                } else {
+                    BotSetupManager.finalizeClonedWorkspace(appContext, activeBotDir) { lvl, tag, msg ->
                         onLog(lvl, tag, msg)
                     }
-                }.getOrElse { err ->
-                    val failed = AutoSetupState(
-                        isRunning = false,
-                        currentStepIndex = 3,
-                        totalSteps = 5,
-                        stepLabel = "Step 3/5 Failed: Nancy-Bot clone",
-                        progress = 0.65f,
-                        errorMessage = err.message ?: "Nancy-Bot clone failed"
-                    )
-                    onState(failed)
-                    return Result.failure(err)
+                    onTerminalLine("\u001B[90m[AUTO 3/5] Verified ${activeBotDir.name}/index.js & valid package.json (skipping clone)\u001B[0m")
+                    onLog(LogLevel.SETUP, "AUTO_3", "Nancy-Bot workspace verified")
                 }
-                activeBotDir = BotSetupManager.getBotDir(context)
-            } else {
-                BotSetupManager.finalizeClonedWorkspace(context, activeBotDir) { lvl, tag, msg ->
-                    onLog(lvl, tag, msg)
+                if (!BotSetupManager.isNancyWorkspaceValid(activeBotDir)) {
+                    throw IllegalStateException("Workspace validation failed: index.js or package.json missing/corrupt in ${activeBotDir.absolutePath}")
                 }
-                onTerminalLine("\u001B[90m[AUTO 3/5] Nancy-Bot already present in ${activeBotDir.name} (skipping clone)\u001B[0m")
-                onLog(LogLevel.SETUP, "AUTO_3", "Nancy-Bot already cloned")
+                SetupStateGuard.markStepCompleted(appContext, 3)
+            } catch (t: Throwable) {
+                return@withContext failPipeline(3, "Nancy-Bot clone", 0.65f, t)
             }
 
             // ── Step 4: Pure-Kotlin NpmTarballInstaller (Bypasses glibc node binary) ──
+            activeStepIndex = 4
+            activeStepName = "npm Dependencies"
+            activeProgress = 0.85f
             onState(
                 AutoSetupState(
                     isRunning = true,
@@ -318,123 +439,121 @@ object AutoSetupPipeline {
                     progress = 0.85f
                 )
             )
-            if (!hasNodeModules(activeBotDir)) {
-                onTerminalLine(
-                    "\u001B[1;32m[AUTO 4/5]\u001B[0m Running NpmTarballInstaller on ${activeBotDir.name}/package.json (zero ProcessBuilder error=2)..."
-                )
-                onLog(LogLevel.SETUP, "AUTO_4", "Installing npm dependencies via pure-Kotlin NpmTarballInstaller")
-                retryStep(
-                    stepName = "pure-Kotlin npm install",
-                    onTerminalLine = onTerminalLine,
-                    onLog = onLog
-                ) {
-                    val installer = NpmTarballInstaller(activeBotDir) { lvl, tag, msg ->
-                        onLog(lvl, tag, msg)
-                    }
-                    installer.installDependenciesFromPackageJson { progressLine ->
-                        onTerminalLine(progressLine)
-                    }
-                }.getOrElse { err ->
-                    val failed = AutoSetupState(
-                        isRunning = false,
-                        currentStepIndex = 4,
-                        totalSteps = 5,
-                        stepLabel = "Step 4/5 Failed: npm dependencies",
-                        progress = 0.85f,
-                        errorMessage = err.message ?: "npm dependency install failed"
+            try {
+                if (!hasNodeModules(activeBotDir)) {
+                    onTerminalLine(
+                        "\u001B[1;32m[AUTO 4/5]\u001B[0m Running NpmTarballInstaller on ${activeBotDir.name}/package.json..."
                     )
-                    onState(failed)
-                    return Result.failure(err)
+                    onLog(LogLevel.SETUP, "AUTO_4", "Installing npm dependencies via pure-Kotlin NpmTarballInstaller")
+                    retryStep(
+                        stepName = "pure-Kotlin npm install",
+                        onTerminalLine = onTerminalLine,
+                        onLog = onLog
+                    ) {
+                        val installer = NpmTarballInstaller(activeBotDir) { lvl, tag, msg ->
+                            onLog(lvl, tag, msg)
+                        }
+                        installer.installFromPackageJson { progressLine ->
+                            onTerminalLine(progressLine)
+                        }
+                    }.getOrElse { err ->
+                        return@withContext failPipeline(4, "npm dependencies", 0.85f, err)
+                    }
+                } else {
+                    onTerminalLine("\u001B[90m[AUTO 4/5] node_modules already populated (skipping npm install)\u001B[0m")
+                    onLog(LogLevel.SETUP, "AUTO_4", "node_modules already installed")
                 }
-            } else {
-                onTerminalLine("\u001B[90m[AUTO 4/5] node_modules already populated (skipping npm install)\u001B[0m")
-                onLog(LogLevel.SETUP, "AUTO_4", "node_modules already installed")
+                SetupStateGuard.markStepCompleted(appContext, 4)
+            } catch (t: Throwable) {
+                return@withContext failPipeline(4, "npm dependencies", 0.85f, t)
             }
 
-            // ── Step 5: Launch via Bundled libnode.so or Real Pre-Flight Check ──
+            // ── Step 5: Launch via Bundled libnode.so + Verify Port 3000 ──────────
+            activeStepIndex = 5
+            activeStepName = "Start Bot Engine"
+            activeProgress = 0.95f
             onState(
                 AutoSetupState(
                     isRunning = true,
                     currentStepIndex = 5,
                     totalSteps = 5,
-                    stepLabel = "Step 5/5: Pre-flight check & starting Nancy-Bot...",
+                    stepLabel = "Step 5/5: Starting Nancy-Bot & checking port 3000...",
                     progress = 0.95f
                 )
             )
-            if (shouldUseLibNodeLaunch(hasBundledLibNode)) {
-                onTerminalLine("\u001B[1;32m${NodeBridge.LIBNODE_DETECTED_LOG}\u001B[0m")
-                onTerminalLine("\u001B[1;32m[AUTO 5/5]\u001B[0m Starting ${activeBotDir.name}/index.js on dedicated BotService libnode.so thread...")
-                onLog(LogLevel.INFO, "AUTO_5", NodeBridge.LIBNODE_DETECTED_LOG)
-                onLog(LogLevel.INFO, "AUTO_5", "Launching filesDir/${activeBotDir.name}/index.js via libnode.so bound to BotService")
-                BotServiceController.start(context)
+            try {
+                if (shouldUseLibNodeLaunch(hasBundledLibNode)) {
+                    onTerminalLine("\u001B[1;32m${NodeBridge.LIBNODE_DETECTED_LOG}\u001B[0m")
+                    onTerminalLine("\u001B[1;32m[AUTO 5/5]\u001B[0m Launching ${activeBotDir.name}/index.js via BotService...")
+                    onLog(LogLevel.INFO, "AUTO_5", NodeBridge.LIBNODE_DETECTED_LOG)
 
-                val doneState = AutoSetupState(
-                    isRunning = false,
-                    currentStepIndex = 5,
-                    totalSteps = 5,
-                    stepLabel = "Ready • Nancy-Bot running via native libnode.so",
-                    progress = 1.0f
-                )
-                onState(doneState)
-                return Result.success(doneState)
+                    val startOutcome = BotServiceController.startAndAwaitReady(appContext, timeoutMs = 15_000L)
+                    return@withContext startOutcome.fold(
+                        onSuccess = {
+                            SetupStateGuard.markSetupFinished(appContext)
+                            val doneState = AutoSetupState(
+                                isRunning = false,
+                                currentStepIndex = 5,
+                                totalSteps = 5,
+                                stepLabel = "Ready • Nancy-Bot running on port 3000",
+                                progress = 1.0f,
+                                canResume = false
+                            )
+                            onState(doneState)
+                            Result.success(doneState)
+                        },
+                        onFailure = { err ->
+                            failPipeline(5, "Start Bot Engine", 0.95f, err)
+                        }
+                    )
+                }
+
+                when (val check = preflightCheckNodeBinary(usrDir, homeDir, onTerminalLine)) {
+                    is NodePreflightResult.Ready -> {
+                        onTerminalLine("\u001B[1;32m[AUTO 5/5]\u001B[0m Starting node index.js under persistent BotService...")
+                        onLog(LogLevel.INFO, "AUTO_5", "Launching node index.js bound to BotService")
+                        val startOutcome = BotServiceController.startAndAwaitReady(appContext, timeoutMs = 15_000L)
+                        return@withContext startOutcome.fold(
+                            onSuccess = {
+                                SetupStateGuard.markSetupFinished(appContext)
+                                val doneState = AutoSetupState(
+                                    isRunning = false,
+                                    currentStepIndex = 5,
+                                    totalSteps = 5,
+                                    stepLabel = "Ready • Nancy-Bot running on port 3000",
+                                    progress = 1.0f,
+                                    canResume = false
+                                )
+                                onState(doneState)
+                                Result.success(doneState)
+                            },
+                            onFailure = { err ->
+                                failPipeline(5, "Start Bot Engine", 0.95f, err)
+                            }
+                        )
+                    }
+                    is NodePreflightResult.GlibcMismatch -> {
+                        return@withContext failPipeline(
+                            5,
+                            "Android Bionic Node.js required",
+                            0.95f,
+                            IllegalStateException(check.diagnostic)
+                        )
+                    }
+                    is NodePreflightResult.Failed -> {
+                        return@withContext failPipeline(
+                            5,
+                            "Node pre-flight",
+                            0.95f,
+                            IllegalStateException(check.reason)
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                return@withContext failPipeline(5, "Start Bot Engine", 0.95f, t)
             }
-
-            when (val check = preflightCheckNodeBinary(usrDir, homeDir, onTerminalLine)) {
-                is NodePreflightResult.Ready -> {
-                    onTerminalLine("\u001B[1;32m[AUTO 5/5]\u001B[0m Starting node index.js under persistent BotService...")
-                    onLog(LogLevel.INFO, "AUTO_5", "Launching node index.js bound to BotService")
-                    BotServiceController.start(context)
-
-                    val doneState = AutoSetupState(
-                        isRunning = false,
-                        currentStepIndex = 5,
-                        totalSteps = 5,
-                        stepLabel = "Ready • Nancy-Bot running in Console",
-                        progress = 1.0f
-                    )
-                    onState(doneState)
-                    return Result.success(doneState)
-                }
-                is NodePreflightResult.GlibcMismatch -> {
-                    onLog(LogLevel.WARN, "AUTO_5", check.diagnostic)
-                    val warnState = AutoSetupState(
-                        isRunning = false,
-                        currentStepIndex = 5,
-                        totalSteps = 5,
-                        stepLabel = "Step 5/5: Android Bionic Node.js required",
-                        progress = 0.95f,
-                        errorMessage = check.diagnostic
-                    )
-                    onState(warnState)
-                    return Result.failure(IllegalStateException(check.diagnostic))
-                }
-                is NodePreflightResult.Failed -> {
-                    onLog(LogLevel.ERROR, "AUTO_5", check.reason)
-                    val errState = AutoSetupState(
-                        isRunning = false,
-                        currentStepIndex = 5,
-                        totalSteps = 5,
-                        stepLabel = "Step 5/5 Failed: Node pre-flight",
-                        progress = 0.95f,
-                        errorMessage = check.reason
-                    )
-                    onState(errState)
-                    return Result.failure(IllegalStateException(check.reason))
-                }
-            }
-        } catch (e: Exception) {
-            onTerminalLine("\u001B[1;31m[AUTO_ERROR]\u001B[0m ${e.message}")
-            onLog(LogLevel.ERROR, "AUTO_SETUP", e.message ?: "Pipeline error")
-            val errState = AutoSetupState(
-                isRunning = false,
-                currentStepIndex = 0,
-                totalSteps = 5,
-                stepLabel = "Auto Setup Failed",
-                progress = 0f,
-                errorMessage = e.message ?: "Auto setup failed"
-            )
-            onState(errState)
-            return Result.failure(e)
+        } catch (t: Throwable) {
+            return@withContext failPipeline(activeStepIndex, activeStepName, activeProgress, t)
         }
     }
 
@@ -471,9 +590,9 @@ object AutoSetupPipeline {
             } else {
                 Result.failure(IllegalStateException("node binary not found at ${nodeBin.absolutePath} after extraction"))
             }
-        } catch (e: Exception) {
-            onTerminalLine("\u001B[1;31m[ERROR]\u001B[0m Node extract failed: ${e.message}")
-            Result.failure(e)
+        } catch (t: Throwable) {
+            onTerminalLine("\u001B[1;31m[ERROR]\u001B[0m Node extract failed: ${t::class.java.simpleName}: ${t.message}")
+            Result.failure(t)
         }
     }
 
@@ -489,8 +608,8 @@ object AutoSetupPipeline {
         for (attempt in 1..maxAttempts) {
             val res = try {
                 block()
-            } catch (e: Exception) {
-                Result.failure(e)
+            } catch (t: Throwable) {
+                Result.failure(t)
             }
             if (res.isSuccess) {
                 return res
@@ -499,8 +618,10 @@ object AutoSetupPipeline {
             val errText = lastError?.message ?: "unknown error"
             onTerminalLine("\u001B[1;31m[ERR]\u001B[0m $stepName attempt $attempt/$maxAttempts failed: $errText")
             onLog(LogLevel.ERROR, "RETRY", "$stepName attempt $attempt/$maxAttempts failed: $errText")
-            if (isError2OrGlibcMismatch(errText)) {
-                onTerminalLine("\u001B[1;33m$GLIBC_MISMATCH_WARN\u001B[0m")
+            if (lastError is Error || lastError is UnsatisfiedLinkError || isError2OrGlibcMismatch(errText)) {
+                if (isError2OrGlibcMismatch(errText)) {
+                    onTerminalLine("\u001B[1;33m$GLIBC_MISMATCH_WARN\u001B[0m")
+                }
                 return Result.failure(lastError ?: IllegalStateException(GLIBC_MISMATCH_WARN))
             }
             if (attempt < maxAttempts) {

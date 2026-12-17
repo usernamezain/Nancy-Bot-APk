@@ -233,6 +233,9 @@ class NpmTarballInstaller(
         }
     }
 
+    fun installFromPackageJson(onProgress: ((String) -> Unit)? = null): Result<BatchInstallReport> =
+        installDependenciesFromPackageJson(onProgress)
+
     private fun resolvePackageVersion(pkgName: String, versionSpec: String): Pair<String, JSONObject> {
         val encodedName = if (pkgName.startsWith("@")) {
             pkgName.replace("/", "%2F")

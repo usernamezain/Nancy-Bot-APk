@@ -22,11 +22,13 @@ import com.example.model.VaultItem
 import com.example.model.VaultNote
 import com.example.model.VaultSettings
 import com.example.model.WhatsAppAuthStatus
-import com.example.service.AutoSetupPipeline
 import com.example.service.BotServiceController
 import com.example.service.BotSetupManager
+import com.example.service.CrashLogger
 import com.example.service.EnvFileManager
 import com.example.service.LocalBotServer
+import com.example.service.NodeBridge
+import com.example.service.NpmTarballInstaller
 import com.example.service.PluginStoreManager
 import com.example.service.TermuxBootstrapInstaller
 import com.termux.terminal.TerminalSessionState
@@ -89,7 +91,8 @@ data class BotUiState(
     val isSavingEnv: Boolean = false,
     val envError: String? = null,
     val actionFeedback: String? = null,
-    val isBatteryExempt: Boolean = false
+    val isBatteryExempt: Boolean = false,
+    val lastCrashLog: String? = null
 )
 
 class BotViewModel(application: Application) : AndroidViewModel(application) {
@@ -114,13 +117,86 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     init {
+        val recoveredCrash = CrashLogger.readLastCrashLog(application)
+        val recoveredSetup = BotServiceController.recoverInterruptedSetup(application)
+        if (recoveredCrash != null || recoveredSetup != null) {
+            _uiState.update {
+                it.copy(
+                    lastCrashLog = recoveredCrash,
+                    autoSetupState = recoveredSetup ?: it.autoSetupState
+                )
+            }
+        }
+        BotServiceController.onAutoSetupLog = { level, tag, msg ->
+            appendLocalLog(level, tag, msg)
+        }
         refreshBatteryOptimizationState()
         refreshStorageAndWorkspace()
         loadPluginStore()
         observeServiceLifecycle()
+        observeAutoSetupState()
+        observeServiceStartupError()
         observeTerminalSession()
         viewModelScope.launch(Dispatchers.IO) {
             BotServiceController.ensureShellStarted(application)
+        }
+    }
+
+    private fun observeAutoSetupState() {
+        val app = getApplication<Application>()
+        var wasRunning = false
+        viewModelScope.launch {
+            BotServiceController.autoSetupState.collect { pipelineState ->
+                val justFinished = wasRunning && !pipelineState.isRunning
+                wasRunning = pipelineState.isRunning
+                _uiState.update { it.copy(autoSetupState = pipelineState) }
+                if (justFinished) {
+                    val stats = BotSetupManager.readStorageStats(app)
+                    val hasNode = BotServiceController.isNativeNodeAvailable(app)
+                    val breakdown = repository.fetchStorageBreakdown(BotServiceController.serviceRunning.value)
+                    _uiState.update {
+                        it.copy(
+                            storageStats = stats,
+                            storageBreakdown = breakdown,
+                            isNativeNodeAvailable = hasNode,
+                            lastCrashLog = CrashLogger.readLastCrashLog(app) ?: it.lastCrashLog
+                        )
+                    }
+                    if (stats.isBotSetup) {
+                        repository.fetchConfig().onSuccess { cfg ->
+                            _uiState.update {
+                                it.copy(
+                                    config = cfg,
+                                    profileDraft = if (it.profileDirty) it.profileDraft else cfg.profile
+                                )
+                            }
+                        }
+                        repository.fetchPackages().onSuccess { pkgs ->
+                            _uiState.update { it.copy(packages = pkgs) }
+                        }
+                        loadPluginStore()
+                        refreshEnvInternal()
+                        refreshVaultInternal()
+                    }
+                    val err = pipelineState.errorMessage
+                    when {
+                        !err.isNullOrBlank() -> showFeedback("Auto setup failed: $err")
+                        pipelineState.previewNotice != null -> showFeedback(pipelineState.previewNotice)
+                        pipelineState.progress >= 1f -> showFeedback("Nancy-Bot running on 127.0.0.1:3000")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun observeServiceStartupError() {
+        viewModelScope.launch {
+            BotServiceController.startupError.collect { err ->
+                if (!err.isNullOrBlank()) {
+                    appendLocalLog(LogLevel.ERROR, "ENGINE", err)
+                    showFeedback(err)
+                }
+            }
         }
     }
 
@@ -233,57 +309,14 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
 
     fun autoSetupAndStart() {
         val app = getApplication<Application>()
-        if (_uiState.value.autoSetupState.isRunning) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val result = AutoSetupPipeline.run(
-                context = app,
-                onState = { pipelineState ->
-                    _uiState.update { it.copy(autoSetupState = pipelineState) }
-                },
-                onTerminalLine = { termLine ->
-                    BotServiceController.terminalSession.appendLocalLine(termLine)
-                },
-                onLog = { level, tag, msg ->
-                    appendLocalLog(level, tag, msg)
-                }
-            )
-            val stats = BotSetupManager.readStorageStats(app)
-            val hasNode = BotServiceController.isNativeNodeAvailable(app)
-            val breakdown = repository.fetchStorageBreakdown(BotServiceController.serviceRunning.value)
-            _uiState.update {
-                it.copy(
-                    storageStats = stats,
-                    storageBreakdown = breakdown,
-                    isNativeNodeAvailable = hasNode
-                )
-            }
-            if (stats.isBotSetup) {
-                repository.fetchConfig().onSuccess { cfg ->
-                    _uiState.update {
-                        it.copy(
-                            config = cfg,
-                            profileDraft = if (it.profileDirty) it.profileDraft else cfg.profile
-                        )
-                    }
-                }
-                repository.fetchPackages().onSuccess { pkgs ->
-                    _uiState.update { it.copy(packages = pkgs) }
-                }
-                loadPluginStore()
-                refreshEnvInternal()
-                refreshVaultInternal()
-            }
-            result.onSuccess { finalState ->
-                val notice = finalState.previewNotice
-                if (notice != null) {
-                    showFeedback(notice)
-                } else {
-                    showFeedback("Nancy-Bot running in embedded Console")
-                }
-            }.onFailure { err ->
-                showFeedback("Auto setup failed: ${err.message}")
-            }
-        }
+        if (BotServiceController.autoSetupState.value.isRunning) return
+        BotServiceController.startAutoSetup(app)
+    }
+
+    fun dismissCrashLog() {
+        val app = getApplication<Application>()
+        CrashLogger.clearLastCrashLog(app)
+        _uiState.update { it.copy(lastCrashLog = null) }
     }
 
     fun downloadTerminalBootstrap() {
@@ -336,9 +369,142 @@ class BotViewModel(application: Application) : AndroidViewModel(application) {
         val app = getApplication<Application>()
         val clean = command.trim()
         if (clean.isEmpty()) return
-        BotServiceController.ensureForegroundShell(app)
+        BotServiceController.ensureShellStarted(app)
         BotServiceController.terminalSession.sendCommand(clean)
         appendLocalLog(LogLevel.CMD, "TERM", clean)
+    }
+
+    fun quickCloneNancyBot() {
+        val app = getApplication<Application>()
+        if (_uiState.value.isSettingUpBot) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isSettingUpBot = true) }
+            BotServiceController.terminalSession.appendLocalLine(
+                "\u001B[1;36m[SETUP]\u001B[0m Downloading Nancy-Bot into filesDir/nancy-bot..."
+            )
+            val result = BotSetupManager.downloadNancyBot(app) { level, tag, msg ->
+                appendLocalLog(level, tag, msg)
+                BotServiceController.terminalSession.appendLocalLine("[$tag] $msg")
+            }
+            result.onSuccess { stats ->
+                val breakdown = repository.fetchStorageBreakdown(BotServiceController.serviceRunning.value)
+                _uiState.update {
+                    it.copy(
+                        storageStats = stats,
+                        storageBreakdown = breakdown,
+                        isSettingUpBot = false
+                    )
+                }
+                refreshEnvInternal()
+                BotServiceController.terminalSession.appendLocalLine(
+                    "\u001B[1;32m[OK]\u001B[0m Nancy-Bot workspace ready (${stats.pluginCount} plugins)."
+                )
+                showFeedback("Nancy-Bot cloned (${stats.pluginCount} plugins)")
+            }.onFailure { err ->
+                _uiState.update { it.copy(isSettingUpBot = false) }
+                BotServiceController.terminalSession.appendLocalLine(
+                    "\u001B[1;31m[ERROR]\u001B[0m Clone failed: ${err.message}"
+                )
+                showFeedback("Clone failed: ${err.message}")
+            }
+        }
+    }
+
+    fun quickInstallPackages() {
+        val app = getApplication<Application>()
+        if (_uiState.value.isInstallingPackage) return
+        val botDir = BotSetupManager.getBotDir(app)
+        if (!BotSetupManager.isValidPackageJson(java.io.File(botDir, "package.json"))) {
+            BotServiceController.terminalSession.appendLocalLine(
+                "\u001B[1;33m[HINT]\u001B[0m Run 'Setup / Clone Nancy-Bot' first to create package.json."
+            )
+            showFeedback("Clone Nancy-Bot first before installing packages")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(
+                    isInstallingPackage = true,
+                    installingPackageName = "package.json",
+                    packageStatusMessage = "Installing dependencies from package.json...",
+                    isPackageError = false
+                )
+            }
+            BotServiceController.terminalSession.appendLocalLine(
+                "\u001B[1;36m[NPM]\u001B[0m Resolving dependencies from ${botDir.absolutePath}/package.json..."
+            )
+            val installer = NpmTarballInstaller(botDir) { level, tag, msg ->
+                appendLocalLog(level, tag, msg)
+                BotServiceController.terminalSession.appendLocalLine("[$tag] $msg")
+            }
+            val result = installer.installFromPackageJson { line ->
+                BotServiceController.terminalSession.appendLocalLine(line)
+            }
+            result.onSuccess { report ->
+                repository.fetchPackages().onSuccess { pkgs ->
+                    _uiState.update { it.copy(packages = pkgs) }
+                }
+                refreshStorageAndWorkspace()
+                _uiState.update {
+                    it.copy(
+                        isInstallingPackage = false,
+                        installingPackageName = null,
+                        packageStatusMessage = "Installed ${report.installedCount} packages",
+                        isPackageError = false
+                    )
+                }
+                BotServiceController.terminalSession.appendLocalLine(
+                    "\u001B[1;32m[OK]\u001B[0m Packages installed (${report.installedCount} OK, ${report.skippedNativeCount} native skipped)."
+                )
+                showFeedback("Installed ${report.installedCount} packages")
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isInstallingPackage = false,
+                        installingPackageName = null,
+                        packageStatusMessage = err.message ?: "Package install failed",
+                        isPackageError = true
+                    )
+                }
+                BotServiceController.terminalSession.appendLocalLine(
+                    "\u001B[1;31m[ERROR]\u001B[0m Package install failed: ${err.message}"
+                )
+                showFeedback("Package install failed: ${err.message}")
+            }
+        }
+    }
+
+    fun quickStartBotInConsole() {
+        val app = getApplication<Application>()
+        if (!BotSetupManager.isBotSetup(app)) {
+            BotServiceController.terminalSession.appendLocalLine(
+                "\u001B[1;33m[HINT]\u001B[0m Workspace incomplete — tap 'Setup / Clone Nancy-Bot' first."
+            )
+            showFeedback("Setup / Clone Nancy-Bot first")
+            return
+        }
+        if (BotServiceController.serviceRunning.value) {
+            BotServiceController.terminalSession.appendLocalLine(
+                "\u001B[1;32m[OK]\u001B[0m Nancy-Bot engine is already running on 127.0.0.1:3000."
+            )
+            showFeedback("Bot is already running on :3000")
+            return
+        }
+        val hasLibNode = NodeBridge.isLibNodeAvailable(app)
+        val ts = BotServiceController.terminalSession.state.value
+        if (hasLibNode || !ts.usingTermuxBootstrap) {
+            BotServiceController.terminalSession.appendLocalLine(
+                if (hasLibNode) {
+                    "\u001B[1;36m[START]\u001B[0m Launching index.js via bundled libnode.so..."
+                } else {
+                    "\u001B[1;36m[START]\u001B[0m Starting BotService (127.0.0.1:3000)..."
+                }
+            )
+            BotServiceController.start(app)
+        } else {
+            BotServiceController.start(app)
+            BotServiceController.terminalSession.sendCommand("node index.js")
+        }
     }
 
     fun sendTerminalInterrupt() {

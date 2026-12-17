@@ -400,6 +400,80 @@ class VaultAndPluginArchitectureTest {
             sandbox.deleteRecursively()
         }
     }
-}
 
+    @Test
+    fun `setup state guard crash logger workspace check sh hints and port check behave safely`() {
+        // 1. SetupStateGuard recovery when interrupted mid-step
+        val interrupted = com.example.service.SetupStateGuard.recoverFromValues(
+            inProgress = true,
+            lastCompletedStep = 1,
+            lastError = null,
+            crashFallback = null
+        )
+        assertTrue(interrupted != null)
+        assertFalse(interrupted!!.isRunning)
+        assertTrue(interrupted.canResume)
+        assertTrue(interrupted.stepLabel.contains("Step 2/5"))
+
+        val cleanState = com.example.service.SetupStateGuard.recoverFromValues(
+            inProgress = false,
+            lastCompletedStep = 5,
+            lastError = null,
+            crashFallback = null
+        )
+        assertEquals(null, cleanState)
+
+        // 2. CrashLogger report formatting
+        val report = com.example.service.CrashLogger.formatCrashReport(
+            header = "Step 1/5 (Install Terminal Bootstrap) failed",
+            throwable = IllegalStateException("Disk full test")
+        )
+        assertTrue(report.contains("BOTENGINE CRASH REPORT"))
+        assertTrue(report.contains("IllegalStateException: Disk full test"))
+
+        // 3. Nancy workspace validation
+        val sandbox = createTempDirectory("botengine-workspace-test").toFile()
+        try {
+            assertFalse(com.example.service.BotSetupManager.isNancyWorkspaceValid(sandbox))
+            File(sandbox, "index.js").writeText("console.log('ready');")
+            File(sandbox, "package.json").writeText("{bad json")
+            File(sandbox, "plugins").mkdirs()
+            assertFalse(com.example.service.BotSetupManager.isValidPackageJson(File(sandbox, "package.json")))
+            assertFalse(com.example.service.BotSetupManager.isNancyWorkspaceValid(sandbox))
+
+            File(sandbox, "package.json").writeText("""{"name":"nancy-bot","dependencies":{}}""")
+            assertTrue(com.example.service.BotSetupManager.isValidPackageJson(File(sandbox, "package.json")))
+            assertTrue(com.example.service.BotSetupManager.isNancyWorkspaceValid(sandbox))
+        } finally {
+            sandbox.deleteRecursively()
+        }
+
+        // 4. TerminalSession sh command hints
+        assertTrue(
+            com.termux.terminal.TerminalSession.buildAndroidShHint("node index.js", usingTermuxBootstrap = false)!!
+                .contains("Start Bot")
+        )
+        assertTrue(
+            com.termux.terminal.TerminalSession.buildAndroidShHint("git clone foo", usingTermuxBootstrap = false)!!
+                .contains("Setup / Clone Nancy-Bot")
+        )
+        assertTrue(
+            com.termux.terminal.TerminalSession.buildAndroidShHint("npm install", usingTermuxBootstrap = false)!!
+                .contains("Install Packages")
+        )
+        assertEquals(null, com.termux.terminal.TerminalSession.buildAndroidShHint("ls -la", usingTermuxBootstrap = false))
+        assertEquals(null, com.termux.terminal.TerminalSession.buildAndroidShHint("node index.js", usingTermuxBootstrap = true))
+
+        // 5. Real port listening check
+        val server = java.net.ServerSocket(0)
+        try {
+            val port = server.localPort
+            assertTrue(com.example.service.BotServiceController.isPortListening("127.0.0.1", port))
+            server.close()
+            assertFalse(com.example.service.BotServiceController.isPortListening("127.0.0.1", port))
+        } finally {
+            runCatching { server.close() }
+        }
+    }
+}
 

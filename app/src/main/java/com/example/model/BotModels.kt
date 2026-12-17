@@ -124,7 +124,8 @@ data class AutoSetupState(
     val stepLabel: String = "",
     val progress: Float = 0f,
     val previewNotice: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val canResume: Boolean = false
 )
 
 data class StorageBreakdown(

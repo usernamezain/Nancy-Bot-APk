@@ -146,6 +146,11 @@ object TermuxBootstrapInstaller {
                 while (entry != null) {
                     val name = entry.name.trimStart('/')
                     if (name == "SYMLINKS.txt") {
+                        if (entry.size > 2_097_152L) {
+                            zip.closeEntry()
+                            entry = zip.nextEntry
+                            continue
+                        }
                         val content = zip.readBytes().toString(Charsets.UTF_8)
                         content.lineSequence().forEach { rawLine ->
                             val parts = rawLine.split('\u2190') // '←'
@@ -226,11 +231,12 @@ object TermuxBootstrapInstaller {
                 "\u001B[1;32m[READY]\u001B[0m Termux bootstrap ready: ${BotSetupManager.formatBytes(usrBytes)} | Free: ${BotSetupManager.formatBytes(freeAfter)}"
             )
             Result.success(usrBytes)
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
+            CrashLogger.recordSetupCrash(context, 1, "Termux bootstrap", t)
             tempZip.delete()
             stagingDir.deleteRecursively()
-            onTerminalLine("\u001B[1;31m[ERROR]\u001B[0m Bootstrap install failed: ${e.message}")
-            Result.failure(e)
+            onTerminalLine("\u001B[1;31m[ERROR]\u001B[0m Bootstrap install failed: ${t::class.java.simpleName}: ${t.message}")
+            Result.failure(t)
         }
     }
 

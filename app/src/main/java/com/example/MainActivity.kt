@@ -138,6 +138,7 @@ private val NAV_TABS = listOf(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.example.service.CrashLogger.installUncaughtExceptionHandler(applicationContext)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.BLACK),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.BLACK)
@@ -340,7 +341,8 @@ fun BotEngineApp(
                                 onBatteryRefresh = viewModel::refreshBatteryOptimizationState,
                                 onOpenStorage = openStorageReview,
                                 onOpenEnvEditor = openEnvEditor,
-                                onOpenConsole = { navigateTo(ROUTE_CONSOLE) }
+                                onOpenConsole = { navigateTo(ROUTE_CONSOLE) },
+                                onDismissCrashLog = viewModel::dismissCrashLog
                             )
                         }
                         composable(ROUTE_TOGGLES) {
@@ -382,7 +384,10 @@ fun BotEngineApp(
                                 onSendInterrupt = viewModel::sendTerminalInterrupt,
                                 onClearTerminal = viewModel::clearTerminalScreen,
                                 onRestartShell = viewModel::restartTerminalShell,
-                                onCopyFeedback = viewModel::showTransientMessage
+                                onCopyFeedback = viewModel::showTransientMessage,
+                                onQuickSetupClone = viewModel::quickCloneNancyBot,
+                                onQuickInstallPackages = viewModel::quickInstallPackages,
+                                onQuickStartBot = viewModel::quickStartBotInConsole
                             )
                         }
                         composable(ROUTE_PACKAGES) {

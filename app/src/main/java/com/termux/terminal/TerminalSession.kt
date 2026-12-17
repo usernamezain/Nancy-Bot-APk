@@ -35,7 +35,9 @@ class TerminalSession(
     private val _state = MutableStateFlow(TerminalSessionState())
     val state: StateFlow<TerminalSessionState> = _state.asStateFlow()
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler: Handler? = runCatching {
+        Looper.getMainLooper()?.let { Handler(it) }
+    }.getOrNull()
     private val writeLock = Any()
     private val lineInputBuffer = StringBuilder()
     private val outputLineAccumulator = StringBuilder()
@@ -75,7 +77,12 @@ class TerminalSession(
 
     init {
         emulator.onScreenUpdated = {
-            mainHandler.post { onSessionOutputChanged?.invoke() }
+            val handler = mainHandler
+            if (handler != null) {
+                handler.post { onSessionOutputChanged?.invoke() }
+            } else {
+                onSessionOutputChanged?.invoke()
+            }
         }
         emulator.onTitleChanged = { nextTitle ->
             _state.value = _state.value.copy(title = nextTitle)
@@ -254,6 +261,9 @@ class TerminalSession(
         val clean = command.trimEnd('\r', '\n')
         if (clean.isEmpty()) return
         ensureStarted()
+        if (interceptAndroidShCommandIfNeeded(clean, echoCommand = true)) {
+            return
+        }
         if (usingPtyMode) {
             writeRaw("$clean\n")
         } else {
@@ -289,7 +299,9 @@ class TerminalSession(
                     val cmd = lineInputBuffer.toString()
                     lineInputBuffer.setLength(0)
                     emulator.appendText("\r\n")
-                    writeRaw("$cmd\n")
+                    if (!interceptAndroidShCommandIfNeeded(cmd, echoCommand = false)) {
+                        writeRaw("$cmd\n")
+                    }
                 }
                 '\u007F', '\b' -> {
                     if (lineInputBuffer.isNotEmpty()) {
@@ -453,7 +465,33 @@ class TerminalSession(
         }
     }
 
+    private fun interceptAndroidShCommandIfNeeded(rawCommand: String, echoCommand: Boolean): Boolean {
+        val hint = buildAndroidShHint(rawCommand, _state.value.usingTermuxBootstrap) ?: return false
+        if (echoCommand) {
+            emulator.appendText("$rawCommand\r\n")
+            lineInputBuffer.setLength(0)
+        }
+        emulator.appendSystemLine("\u001B[1;33m$hint\u001B[0m")
+        if (!usingPtyMode) {
+            emitPrompt()
+        }
+        return true
+    }
+
     companion object {
         private val ANSI_STRIP_REGEX = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
+
+        fun buildAndroidShHint(rawCommand: String, usingTermuxBootstrap: Boolean): String? {
+            if (usingTermuxBootstrap) return null
+            val trimmed = rawCommand.trim()
+            if (trimmed.isEmpty()) return null
+            val firstToken = trimmed.split(Regex("\\s+")).firstOrNull()?.lowercase() ?: return null
+            return when (firstToken) {
+                "node" -> "[HINT] '/system/bin/sh' has no 'node' CLI — tap 'Start Bot' above to run index.js via bundled libnode.so."
+                "git" -> "[HINT] '/system/bin/sh' has no 'git' CLI — tap 'Setup / Clone Nancy-Bot' above to download via Kotlin."
+                "npm", "npx" -> "[HINT] '/system/bin/sh' has no 'npm' CLI — tap 'Install Packages' above to install from package.json."
+                else -> null
+            }
+        }
     }
 }

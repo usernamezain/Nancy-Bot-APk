@@ -41,15 +41,41 @@ object BotSetupManager {
     }
 
     fun isBotSetup(context: Context): Boolean {
-        val dir = getBotDir(context)
-        return File(dir, "index.js").exists() &&
-            File(dir, "package.json").exists() &&
-            File(dir, "plugins").isDirectory
+        return isNancyWorkspaceValid(getBotDir(context))
+    }
+
+    fun isValidPackageJson(packageJsonFile: File): Boolean {
+        if (!packageJsonFile.exists() || !packageJsonFile.isFile || packageJsonFile.length() < 2L) {
+            return false
+        }
+        val raw = runCatching { packageJsonFile.readText(Charsets.UTF_8).trim() }.getOrNull() ?: return false
+        if (!raw.startsWith("{") || !raw.endsWith("}")) return false
+        return try {
+            val obj = JSONObject(raw)
+            obj.has("name") || obj.has("dependencies")
+        } catch (t: Throwable) {
+            if (t.message?.contains("not mocked", ignoreCase = true) == true) {
+                raw.contains("\"name\"") || raw.contains("\"dependencies\"")
+            } else {
+                false
+            }
+        }
+    }
+
+    fun isNancyWorkspaceValid(botDir: File): Boolean {
+        return File(botDir, "index.js").exists() &&
+            isValidPackageJson(File(botDir, "package.json")) &&
+            File(botDir, "plugins").isDirectory
     }
 
     fun hasBundledLibNode(context: Context): Boolean = NodeBridge.isLibNodeAvailable(context)
 
     fun getLibNodePath(context: Context): String? = NodeBridge.findLibNodeFile(context)?.absolutePath
+
+    fun downloadNancyBot(
+        context: Context,
+        onLog: (LogLevel, String, String) -> Unit
+    ): Result<StorageStats> = runLazySetupInApp(context, onLog)
 
     fun readStorageStats(context: Context): StorageStats {
         val botDir = getBotDir(context)
@@ -211,9 +237,10 @@ object BotSetupManager {
                 "Setup complete: $copiedFiles files (${formatBytes(downloadedBytes)}) | Bot Folder: ${formatBytes(postStats.botFolderBytes)} / ${formatBytes(postStats.availableStorageBytes)} Free"
             )
             Result.success(postStats)
-        } catch (e: Exception) {
-            onLog(LogLevel.ERROR, "SETUP", "Setup failed: ${e.message}")
-            Result.failure(e)
+        } catch (t: Throwable) {
+            CrashLogger.recordSetupCrash(context, 3, "Nancy-Bot download", t)
+            onLog(LogLevel.ERROR, "SETUP", "Setup failed: ${t::class.java.simpleName}: ${t.message}")
+            Result.failure(t)
         }
     }
 

@@ -72,27 +72,27 @@ import com.example.ui.theme.LogWarnColor
 import com.example.viewmodel.BotUiState
 import com.termux.view.TerminalView
 
-private data class QuickTerminalCommand(
+private data class QuickTerminalAction(
     val id: String,
     val label: String,
-    val command: String
+    val copyText: String
 )
 
-private val QUICK_COMMANDS = listOf(
-    QuickTerminalCommand(
+private val QUICK_ACTIONS = listOf(
+    QuickTerminalAction(
         id = "clone",
-        label = "git clone Nancy-Bot",
-        command = "git clone https://github.com/usernamezain/Nancy-Bot"
+        label = "Setup / Clone Nancy-Bot",
+        copyText = "git clone https://github.com/usernamezain/Nancy-Bot ."
     ),
-    QuickTerminalCommand(
+    QuickTerminalAction(
         id = "npm",
-        label = "cd Nancy-Bot && npm install",
-        command = "cd Nancy-Bot && npm install"
+        label = "Install Packages",
+        copyText = "npm install"
     ),
-    QuickTerminalCommand(
+    QuickTerminalAction(
         id = "node",
-        label = "node index.js",
-        command = "node index.js"
+        label = "Start Bot",
+        copyText = "node index.js"
     )
 )
 
@@ -121,6 +121,9 @@ private val EXTRA_KEYS = listOf(
 fun ConsoleScreen(
     state: BotUiState,
     onRunCommand: (String) -> Unit,
+    onQuickSetupClone: () -> Unit,
+    onQuickInstallPackages: () -> Unit,
+    onQuickStartBot: () -> Unit,
     onSendInterrupt: () -> Unit,
     onClearTerminal: () -> Unit,
     onRestartShell: () -> Unit,
@@ -210,7 +213,7 @@ fun ConsoleScreen(
             }
         )
 
-        // One-tap copyable & runnable command bar
+        // One-tap real action bar (Setup / Clone, Install Packages, Start Bot)
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(vertical = 2.dp),
@@ -218,7 +221,7 @@ fun ConsoleScreen(
                 .fillMaxWidth()
                 .testTag("one_tap_command_bar")
         ) {
-            items(QUICK_COMMANDS, key = { it.id }) { item ->
+            items(QUICK_ACTIONS, key = { it.id }) { item ->
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = BotCard,
@@ -232,7 +235,13 @@ fun ConsoleScreen(
                         modifier = Modifier.height(48.dp)
                     ) {
                         Surface(
-                            onClick = { onRunCommand(item.command) },
+                            onClick = {
+                                when (item.id) {
+                                    "clone" -> onQuickSetupClone()
+                                    "npm" -> onQuickInstallPackages()
+                                    "node" -> onQuickStartBot()
+                                }
+                            },
                             color = BotCard,
                             modifier = Modifier
                                 .height(48.dp)
@@ -261,14 +270,14 @@ fun ConsoleScreen(
                         }
                         IconButton(
                             onClick = {
-                                clipboardManager.setText(AnnotatedString(item.command))
-                                onCopyFeedback("Copied: ${item.command}")
+                                clipboardManager.setText(AnnotatedString(item.copyText))
+                                onCopyFeedback("Copied: ${item.copyText}")
                             },
                             modifier = Modifier.testTag("copy_cmd_${item.id}")
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.ContentCopy,
-                                contentDescription = "Copy ${item.command}",
+                                contentDescription = "Copy ${item.copyText}",
                                 tint = BotTextSecondary,
                                 modifier = Modifier.size(15.dp)
                             )
