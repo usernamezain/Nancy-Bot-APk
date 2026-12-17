@@ -60,6 +60,7 @@ object CrashLogger {
         stepName: String,
         throwable: Throwable
     ) {
+        if (throwable is kotlin.coroutines.cancellation.CancellationException) return
         runCatching {
             writeCrashReport(
                 file = setupCrashFile(context),

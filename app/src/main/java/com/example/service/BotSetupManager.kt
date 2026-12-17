@@ -17,6 +17,7 @@ import java.io.File
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
+import kotlin.coroutines.cancellation.CancellationException
 
 object BotSetupManager {
     private const val BOT_DIR_NAME = "nancy-bot"
@@ -204,6 +205,9 @@ object BotSetupManager {
             }
 
             if (githubResult.isFailure) {
+                githubResult.exceptionOrNull()?.let { err ->
+                    if (err is CancellationException) throw err
+                }
                 onLog(
                     LogLevel.WARN,
                     "SETUP",
@@ -238,6 +242,7 @@ object BotSetupManager {
             )
             Result.success(postStats)
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             CrashLogger.recordSetupCrash(context, 3, "Nancy-Bot download", t)
             onLog(LogLevel.ERROR, "SETUP", "Setup failed: ${t::class.java.simpleName}: ${t.message}")
             Result.failure(t)

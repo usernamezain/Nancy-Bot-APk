@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.example.model.AutoSetupState
 import com.example.model.LogLevel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -93,6 +94,12 @@ object SetupStateGuard {
             .putBoolean(KEY_SETUP_IN_PROGRESS, false)
             .putInt(KEY_STEP5_CRASH_COUNT, 0)
             .remove(KEY_LAST_SETUP_ERROR)
+            .apply()
+    }
+
+    fun clearInProgressWithoutError(context: Context) {
+        prefs(context).edit()
+            .putBoolean(KEY_SETUP_IN_PROGRESS, false)
             .apply()
     }
 
@@ -317,6 +324,7 @@ object AutoSetupPipeline {
         var activeProgress = 0.15f
 
         fun failPipeline(stepIdx: Int, stepTitle: String, progress: Float, t: Throwable): Result<AutoSetupState> {
+            if (t is CancellationException) throw t
             val crashCount = SetupStateGuard.getStep5CrashCount(appContext)
             val tripped = stepIdx == 5 && crashCount >= SetupStateGuard.STEP5_CRASH_LIMIT
             val detail = if (tripped) {
@@ -401,6 +409,7 @@ object AutoSetupPipeline {
                 }
                 SetupStateGuard.markStepCompleted(appContext, 1)
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 return@withContext failPipeline(1, "Bootstrap", 0.15f, t)
             }
 
@@ -456,6 +465,7 @@ object AutoSetupPipeline {
                 }
                 SetupStateGuard.markStepCompleted(appContext, 2)
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 return@withContext failPipeline(2, "Node.js runtime", 0.40f, t)
             }
 
@@ -502,6 +512,7 @@ object AutoSetupPipeline {
                 }
                 SetupStateGuard.markStepCompleted(appContext, 3)
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 return@withContext failPipeline(3, "Nancy-Bot clone", 0.65f, t)
             }
 
@@ -544,6 +555,7 @@ object AutoSetupPipeline {
                 }
                 SetupStateGuard.markStepCompleted(appContext, 4)
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 return@withContext failPipeline(4, "npm dependencies", 0.85f, t)
             }
 
@@ -564,7 +576,7 @@ object AutoSetupPipeline {
                     isRunning = true,
                     currentStepIndex = 5,
                     totalSteps = 5,
-                    stepLabel = "Step 5/5: Running libnode diagnostic & starting port 3000...",
+                    stepLabel = "Step 5/5: Starting Nancy-Bot & loading plugins (up to 90s)...",
                     progress = 0.95f,
                     step5CrashCount = SetupStateGuard.getStep5CrashCount(appContext)
                 )
@@ -575,17 +587,30 @@ object AutoSetupPipeline {
                     onTerminalLine("\u001B[1;32m[AUTO 5/5]\u001B[0m Launching ${activeBotDir.name}/index.js in isolated :node process...")
                     onLog(LogLevel.INFO, "AUTO_5", NodeBridge.LIBNODE_DETECTED_LOG)
 
-                    val startOutcome = BotServiceController.startAndAwaitReady(appContext, timeoutMs = 10_000L)
+                    val startOutcome = BotServiceController.startAndAwaitReady(
+                        appContext,
+                        timeoutMs = BotServiceController.PORT_3000_READY_TIMEOUT_MS
+                    )
                     return@withContext startOutcome.fold(
                         onSuccess = {
                             SetupStateGuard.resetStep5CrashCount(appContext)
                             SetupStateGuard.markSetupFinished(appContext)
+                            val alivePending = BotServiceController.timedOutWhileRuntimeAlive
                             val doneState = AutoSetupState(
                                 isRunning = false,
                                 currentStepIndex = 5,
                                 totalSteps = 5,
-                                stepLabel = "Ready • Nancy-Bot running on port 3000",
+                                stepLabel = if (alivePending) {
+                                    "Running (:node loading plugins on port 3000)"
+                                } else {
+                                    "Ready • Nancy-Bot running on port 3000"
+                                },
                                 progress = 1.0f,
+                                previewNotice = if (alivePending) {
+                                    "[WARN] :node is still alive after 90s while loading plugins. Kept running — open Live Console to view node_output.log."
+                                } else {
+                                    null
+                                },
                                 canResume = false,
                                 step5CrashCount = 0,
                                 circuitBreakerTripped = false
@@ -594,6 +619,7 @@ object AutoSetupPipeline {
                             Result.success(doneState)
                         },
                         onFailure = { err ->
+                            if (err is CancellationException) throw err
                             failPipeline(5, "Start Bot Engine", 0.95f, err)
                         }
                     )
@@ -603,17 +629,30 @@ object AutoSetupPipeline {
                     is NodePreflightResult.Ready -> {
                         onTerminalLine("\u001B[1;32m[AUTO 5/5]\u001B[0m Starting node index.js under persistent BotService...")
                         onLog(LogLevel.INFO, "AUTO_5", "Launching node index.js bound to BotService")
-                        val startOutcome = BotServiceController.startAndAwaitReady(appContext, timeoutMs = 10_000L)
+                        val startOutcome = BotServiceController.startAndAwaitReady(
+                            appContext,
+                            timeoutMs = BotServiceController.PORT_3000_READY_TIMEOUT_MS
+                        )
                         return@withContext startOutcome.fold(
                             onSuccess = {
                                 SetupStateGuard.resetStep5CrashCount(appContext)
                                 SetupStateGuard.markSetupFinished(appContext)
+                                val alivePending = BotServiceController.timedOutWhileRuntimeAlive
                                 val doneState = AutoSetupState(
                                     isRunning = false,
                                     currentStepIndex = 5,
                                     totalSteps = 5,
-                                    stepLabel = "Ready • Nancy-Bot running on port 3000",
+                                    stepLabel = if (alivePending) {
+                                        "Running (:node loading plugins on port 3000)"
+                                    } else {
+                                        "Ready • Nancy-Bot running on port 3000"
+                                    },
                                     progress = 1.0f,
+                                    previewNotice = if (alivePending) {
+                                        "[WARN] Node process is still alive after 90s while loading plugins. Kept running — open Live Console to view node_output.log."
+                                    } else {
+                                        null
+                                    },
                                     canResume = false,
                                     step5CrashCount = 0,
                                     circuitBreakerTripped = false
@@ -622,6 +661,7 @@ object AutoSetupPipeline {
                                 Result.success(doneState)
                             },
                             onFailure = { err ->
+                                if (err is CancellationException) throw err
                                 failPipeline(5, "Start Bot Engine", 0.95f, err)
                             }
                         )
@@ -644,8 +684,13 @@ object AutoSetupPipeline {
                     }
                 }
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 return@withContext failPipeline(5, "Start Bot Engine", 0.95f, t)
             }
+        } catch (ce: CancellationException) {
+            SetupStateGuard.clearInProgressWithoutError(appContext)
+            onTerminalLine("\u001B[1;33m[CANCELLED]\u001B[0m Setup coroutine cancelled cleanly.")
+            throw ce
         } catch (t: Throwable) {
             return@withContext failPipeline(activeStepIndex, activeStepName, activeProgress, t)
         }
@@ -703,12 +748,14 @@ object AutoSetupPipeline {
             val res = try {
                 block()
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 Result.failure(t)
             }
             if (res.isSuccess) {
                 return res
             }
             lastError = res.exceptionOrNull()
+            if (lastError is CancellationException) throw lastError
             val errText = lastError?.message ?: "unknown error"
             onTerminalLine("\u001B[1;31m[ERR]\u001B[0m $stepName attempt $attempt/$maxAttempts failed: $errText")
             onLog(LogLevel.ERROR, "RETRY", "$stepName attempt $attempt/$maxAttempts failed: $errText")

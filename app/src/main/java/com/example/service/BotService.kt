@@ -18,6 +18,7 @@ import com.example.R
 import com.example.model.AutoSetupState
 import com.example.model.LogLevel
 import com.termux.terminal.TerminalSession
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -52,6 +53,12 @@ object BotServiceController {
 
     private val fallbackSetupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    const val PORT_3000_READY_TIMEOUT_MS = 90_000L
+    const val PORT_3000_POLL_INTERVAL_MS = 1_500L
+
+    @Volatile
+    internal var timedOutWhileRuntimeAlive: Boolean = false
+
     @Volatile
     var onAutoSetupLog: ((LogLevel, String, String) -> Unit)? = null
 
@@ -67,12 +74,33 @@ object BotServiceController {
         _startupError.value = message
     }
 
+    internal fun shouldPreserveRunningNodeOnTimeout(
+        runtimeAlive: Boolean,
+        logRecentlyUpdated: Boolean
+    ): Boolean = runtimeAlive || logRecentlyUpdated
+
+    fun isNodeProcessAlive(context: Context): Boolean {
+        val procAlive = runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            am?.runningAppProcesses?.any { it.processName.endsWith(":node") } == true
+        }.getOrDefault(false)
+        if (procAlive) return true
+        val statusText = runCatching {
+            val f = NodeBridge.nodeStatusFile(context)
+            if (f.exists()) f.readText(Charsets.UTF_8).trim() else ""
+        }.getOrDefault("")
+        if (statusText.startsWith("EXITED:") || statusText == "STOPPED") return false
+        return NodeBridge.isLogRecentlyUpdated(context, windowMs = 15_000L)
+    }
+
     fun recoverInterruptedSetup(context: Context): AutoSetupState? {
         val recovered = SetupStateGuard.recoverIfInterrupted(context)
         if (recovered != null) {
             _serviceRunning.value = false
             _autoSetupState.value = recovered
-            runCatching { stop(context) }
+            if (isNodeProcessAlive(context) || isPortListening("127.0.0.1", 3000)) {
+                runCatching { stop(context) }
+            }
         }
         return recovered
     }
@@ -149,6 +177,9 @@ object BotServiceController {
                 onTerminalLine = { line -> terminalSession.appendLocalLine(line) },
                 onLog = { lvl, tag, msg -> onAutoSetupLog?.invoke(lvl, tag, msg) }
             )
+        } catch (ce: CancellationException) {
+            SetupStateGuard.clearInProgressWithoutError(appContext)
+            throw ce
         } catch (t: Throwable) {
             val err = "${t::class.java.simpleName}: ${t.message ?: "Unexpected setup error"}"
             CrashLogger.recordSetupCrash(appContext, 1, "AutoSetup", t)
@@ -170,6 +201,7 @@ object BotServiceController {
 
     fun start(context: Context) {
         _startupError.value = null
+        timedOutWhileRuntimeAlive = false
         val intent = Intent(context, BotService::class.java).apply {
             action = BotService.ACTION_START_ENGINE
         }
@@ -186,17 +218,26 @@ object BotServiceController {
         }
     }
 
-    suspend fun startAndAwaitReady(context: Context, timeoutMs: Long = 10_000L): Result<Unit> {
+    suspend fun startAndAwaitReady(
+        context: Context,
+        timeoutMs: Long = PORT_3000_READY_TIMEOUT_MS
+    ): Result<Unit> {
         if (SetupStateGuard.isCircuitBreakerTripped(context)) {
             val msg = SetupStateGuard.CIRCUIT_BREAKER_MESSAGE
             _startupError.value = msg
             return Result.failure(IllegalStateException(msg))
         }
         _startupError.value = null
+        timedOutWhileRuntimeAlive = false
         start(context)
-        val deadline = System.currentTimeMillis() + timeoutMs + 5_000L
+        val deadline = System.currentTimeMillis() + timeoutMs + 8_000L
         while (System.currentTimeMillis() < deadline) {
             if (_serviceRunning.value && isPort3000Http200Ready()) {
+                timedOutWhileRuntimeAlive = false
+                SetupStateGuard.resetStep5CrashCount(context)
+                return Result.success(Unit)
+            }
+            if (_serviceRunning.value && timedOutWhileRuntimeAlive) {
                 SetupStateGuard.resetStep5CrashCount(context)
                 return Result.success(Unit)
             }
@@ -204,11 +245,31 @@ object BotServiceController {
             if (!err.isNullOrBlank()) {
                 return Result.failure(IllegalStateException(err))
             }
-            delay(250L)
+            delay(PORT_3000_POLL_INTERVAL_MS)
         }
+
+        val errAfterTimeout = _startupError.value
+        if (!errAfterTimeout.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(errAfterTimeout))
+        }
+
+        val stillAlive = shouldPreserveRunningNodeOnTimeout(
+            runtimeAlive = isNodeProcessAlive(context),
+            logRecentlyUpdated = NodeBridge.isLogRecentlyUpdated(context, windowMs = 15_000L)
+        )
+        if (stillAlive) {
+            val warnMsg = "[WARN] :node is still alive after ${timeoutMs / 1000}s while loading plugins (port 3000 not bound yet). Keeping :node running — open Console to view node_output.log."
+            NodeBridge.appendNodeLogLine(context, warnMsg)
+            terminalSession.appendLocalLine("\u001B[1;33m$warnMsg\u001B[0m")
+            onAutoSetupLog?.invoke(LogLevel.WARN, "NODE", warnMsg)
+            timedOutWhileRuntimeAlive = true
+            SetupStateGuard.resetStep5CrashCount(context)
+            _serviceRunning.value = true
+            return Result.success(Unit)
+        }
+
         val tail = NodeBridge.readNodeOutputTail(context, 10)
-        val baseErr = _startupError.value
-            ?: "Bot did not respond 200 OK on 127.0.0.1:3000 within ${timeoutMs / 1000}s"
+        val baseErr = "Bot did not respond 200 OK on 127.0.0.1:3000 within ${timeoutMs / 1000}s"
         val finalErr = if (tail.isNotBlank() && !baseErr.contains(tail)) {
             "$baseErr\n\nnode_output.log:\n$tail"
         } else {
@@ -344,7 +405,7 @@ class BotService : Service() {
             if (setupJob?.isActive != true) {
                 setupJob = serviceScope.launch(Dispatchers.IO) {
                     BotServiceController.runAutoSetupPipelineSafely(applicationContext)
-                    if (!isEngineActive.get() && !BotServiceController.serviceRunning.value) {
+                    if (!isEngineActive.get() && !BotServiceController.serviceRunning.value && engineStartJob?.isActive != true) {
                         releaseWakeLock()
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
@@ -452,17 +513,20 @@ class BotService : Service() {
                 var sawNodeProcessAlive = false
                 awaitPort3000ThenPromote(
                     runtimeLabel = "libnode.so (:node)",
-                    timeoutMs = 10_000L,
+                    timeoutMs = BotServiceController.PORT_3000_READY_TIMEOUT_MS,
+                    pollIntervalMs = BotServiceController.PORT_3000_POLL_INTERVAL_MS,
                     isRuntimeAlive = {
                         val procAlive = isProcessRunningSuffix(":node")
                         if (procAlive) sawNodeProcessAlive = true
                         val statusText = runCatching {
                             if (statusFile.exists()) statusFile.readText(Charsets.UTF_8).trim() else ""
                         }.getOrDefault("")
+                        val logActive = NodeBridge.isLogRecentlyUpdated(applicationContext, windowMs = 15_000L)
                         when {
-                            statusText.startsWith("EXITED:") -> false
-                            statusText.startsWith("RUNNING:") -> procAlive
-                            sawNodeProcessAlive -> procAlive
+                            statusText.startsWith("EXITED:") || statusText == "STOPPED" -> false
+                            procAlive || logActive -> true
+                            statusText.startsWith("RUNNING:") -> false
+                            sawNodeProcessAlive -> false
                             else -> true // still starting up
                         }
                     },
@@ -489,7 +553,8 @@ class BotService : Service() {
                     session.sendCommand("cd \"${projectDir.absolutePath}\" && \"${usrNode.absolutePath}\" index.js")
                     awaitPort3000ThenPromote(
                         runtimeLabel = "Node.js PTY",
-                        timeoutMs = 10_000L,
+                        timeoutMs = BotServiceController.PORT_3000_READY_TIMEOUT_MS,
+                        pollIntervalMs = BotServiceController.PORT_3000_POLL_INTERVAL_MS,
                         isRuntimeAlive = { session.state.value.isRunning }
                     )
                 }
@@ -500,6 +565,8 @@ class BotService : Service() {
                     failEngineStartup(check.reason)
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             CrashLogger.recordSetupCrash(applicationContext, 5, "BotService startup", t)
             failEngineStartup("${t::class.java.simpleName}: ${t.message ?: "Bot startup error"}")
@@ -542,13 +609,15 @@ class BotService : Service() {
 
     private suspend fun awaitPort3000ThenPromote(
         runtimeLabel: String,
-        timeoutMs: Long = 10_000L,
+        timeoutMs: Long = BotServiceController.PORT_3000_READY_TIMEOUT_MS,
+        pollIntervalMs: Long = BotServiceController.PORT_3000_POLL_INTERVAL_MS,
         isRuntimeAlive: () -> Boolean,
         onFailureCleanup: () -> Unit = {}
     ) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!isUserStopped.get() && System.currentTimeMillis() < deadline) {
             if (BotServiceController.isPort3000Http200Ready("127.0.0.1", 3000)) {
+                BotServiceController.timedOutWhileRuntimeAlive = false
                 SetupStateGuard.resetStep5CrashCount(applicationContext)
                 isEngineActive.set(true)
                 startTimestampMs = System.currentTimeMillis()
@@ -561,43 +630,67 @@ class BotService : Service() {
                 return
             }
             if (!isRuntimeAlive()) {
-                onFailureCleanup()
                 delay(200L)
-                val statusText = runCatching {
-                    val f = NodeBridge.nodeStatusFile(applicationContext)
-                    if (f.exists()) f.readText(Charsets.UTF_8).trim() else ""
-                }.getOrDefault("")
-                val tail = NodeBridge.readNodeOutputTail(applicationContext, 12)
-                val crashCount = SetupStateGuard.getStep5CrashCount(applicationContext)
-                val reason = if (crashCount >= SetupStateGuard.STEP5_CRASH_LIMIT) {
-                    SetupStateGuard.CIRCUIT_BREAKER_MESSAGE
-                } else {
-                    buildString {
-                        append("Isolated :node runtime stopped before port 3000 responded 200 OK")
-                        if (statusText.startsWith("EXITED:")) {
-                            append(" (${statusText.removePrefix("EXITED:")})")
-                        }
-                        if (tail.isNotBlank()) {
-                            append("\n\nnode_output.log:\n")
-                            append(tail)
+                if (!isRuntimeAlive()) {
+                    onFailureCleanup()
+                    val statusText = runCatching {
+                        val f = NodeBridge.nodeStatusFile(applicationContext)
+                        if (f.exists()) f.readText(Charsets.UTF_8).trim() else ""
+                    }.getOrDefault("")
+                    val tail = NodeBridge.readNodeOutputTail(applicationContext, 12)
+                    val crashCount = SetupStateGuard.getStep5CrashCount(applicationContext)
+                    val reason = if (crashCount >= SetupStateGuard.STEP5_CRASH_LIMIT) {
+                        SetupStateGuard.CIRCUIT_BREAKER_MESSAGE
+                    } else {
+                        buildString {
+                            append("Isolated :node runtime stopped before port 3000 responded 200 OK")
+                            if (statusText.startsWith("EXITED:")) {
+                                append(" (${statusText.removePrefix("EXITED:")})")
+                            }
+                            if (tail.isNotBlank()) {
+                                append("\n\nnode_output.log:\n")
+                                append(tail)
+                            }
                         }
                     }
+                    failEngineStartup(reason)
+                    return
                 }
-                failEngineStartup(reason)
-                return
             }
-            delay(250L)
+            delay(pollIntervalMs)
         }
         if (!isUserStopped.get()) {
+            val stillAlive = BotServiceController.shouldPreserveRunningNodeOnTimeout(
+                runtimeAlive = isRuntimeAlive(),
+                logRecentlyUpdated = NodeBridge.isLogRecentlyUpdated(applicationContext, windowMs = 15_000L)
+            )
+            if (stillAlive) {
+                val warnMsg = "[WARN] :node is still alive after ${timeoutMs / 1000}s while loading plugins (port 3000 not bound yet). Keeping :node running — open Console to view node_output.log."
+                NodeBridge.appendNodeLogLine(applicationContext, warnMsg)
+                BotServiceController.terminalSession.appendLocalLine("\u001B[1;33m$warnMsg\u001B[0m")
+                BotServiceController.onAutoSetupLog?.invoke(LogLevel.WARN, "NODE", warnMsg)
+                BotServiceController.timedOutWhileRuntimeAlive = true
+                SetupStateGuard.resetStep5CrashCount(applicationContext)
+                isEngineActive.set(true)
+                startTimestampMs = System.currentTimeMillis()
+                runtimeStatusText = "$runtimeLabel (loading)"
+                acquireWakeLock()
+                BotServiceController.setStartupError(null)
+                BotServiceController.setRunning(true)
+                updateNotificationNow(0L)
+                startNotificationTicker()
+                return
+            }
+
             onFailureCleanup()
             val tail = NodeBridge.readNodeOutputTail(applicationContext, 12)
             val crashCount = SetupStateGuard.getStep5CrashCount(applicationContext)
             val msg = if (crashCount >= SetupStateGuard.STEP5_CRASH_LIMIT) {
                 SetupStateGuard.CIRCUIT_BREAKER_MESSAGE
             } else if (tail.isNotBlank()) {
-                "Timed out waiting for index.js on 127.0.0.1:3000 (10s).\n\nnode_output.log:\n$tail"
+                "Timed out waiting for index.js on 127.0.0.1:3000 (${timeoutMs / 1000}s).\n\nnode_output.log:\n$tail"
             } else {
-                "Timed out waiting for Nancy-Bot bridge on 127.0.0.1:3000 (10s)."
+                "Timed out waiting for Nancy-Bot bridge on 127.0.0.1:3000 (${timeoutMs / 1000}s)."
             }
             failEngineStartup(msg)
         }
@@ -676,6 +769,12 @@ class BotService : Service() {
         tickerJob?.cancel()
         tickerJob = serviceScope.launch {
             while (isActive && isEngineActive.get() && !isUserStopped.get()) {
+                if (BotServiceController.timedOutWhileRuntimeAlive &&
+                    BotServiceController.isPort3000Http200Ready("127.0.0.1", 3000)
+                ) {
+                    BotServiceController.timedOutWhileRuntimeAlive = false
+                    runtimeStatusText = runtimeStatusText.removeSuffix(" (loading)")
+                }
                 val uptime = ((System.currentTimeMillis() - startTimestampMs) / 1000L).coerceAtLeast(0L)
                 updateNotificationNow(uptime)
                 delay(1000L)

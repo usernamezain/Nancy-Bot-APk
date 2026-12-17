@@ -57,6 +57,13 @@ object NodeBridge {
         }
     }
 
+    fun isLogRecentlyUpdated(context: Context, windowMs: Long = 15_000L): Boolean {
+        val logFile = nodeOutputLogFile(context)
+        if (!logFile.exists() || logFile.length() == 0L) return false
+        val ageMs = System.currentTimeMillis() - logFile.lastModified()
+        return ageMs in 0L..windowMs
+    }
+
     fun isLibNodePresentInDir(nativeLibDir: File?): Boolean {
         if (nativeLibDir == null) return false
         val soFile = File(nativeLibDir, LIBNODE_SO_NAME)

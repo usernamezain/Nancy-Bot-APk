@@ -599,6 +599,48 @@ class VaultAndPluginArchitectureTest {
         assertEquals(0, defaultSetup.step5CrashCount)
         assertFalse(defaultSetup.circuitBreakerTripped)
     }
+
+    @Test
+    fun `port 3000 timeout is 90s with 1500ms polling and cancellation is rethrown cleanly`() {
+        assertEquals(90_000L, com.example.service.BotServiceController.PORT_3000_READY_TIMEOUT_MS)
+        assertEquals(1_500L, com.example.service.BotServiceController.PORT_3000_POLL_INTERVAL_MS)
+        assertTrue(
+            com.example.service.BotServiceController.shouldPreserveRunningNodeOnTimeout(
+                runtimeAlive = true,
+                logRecentlyUpdated = false
+            )
+        )
+        assertTrue(
+            com.example.service.BotServiceController.shouldPreserveRunningNodeOnTimeout(
+                runtimeAlive = false,
+                logRecentlyUpdated = true
+            )
+        )
+        assertFalse(
+            com.example.service.BotServiceController.shouldPreserveRunningNodeOnTimeout(
+                runtimeAlive = false,
+                logRecentlyUpdated = false
+            )
+        )
+
+        var loggedError = false
+        var threwCancellation = false
+        try {
+            kotlinx.coroutines.runBlocking {
+                com.example.service.AutoSetupPipeline.retryStep<Unit>(
+                    stepName = "cancel test",
+                    onTerminalLine = { loggedError = true },
+                    onLog = { _, _, _ -> loggedError = true }
+                ) {
+                    throw kotlinx.coroutines.CancellationException("StandaloneCoroutine was cancelled")
+                }
+            }
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            threwCancellation = true
+        }
+        assertTrue(threwCancellation)
+        assertFalse(loggedError)
+    }
 }
 
 

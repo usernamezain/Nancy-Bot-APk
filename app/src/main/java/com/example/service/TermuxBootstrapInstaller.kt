@@ -10,6 +10,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
+import kotlin.coroutines.cancellation.CancellationException
 
 object TermuxBootstrapInstaller {
     private const val MIN_REQUIRED_BYTES = 140L * 1024L * 1024L
@@ -232,9 +233,10 @@ object TermuxBootstrapInstaller {
             )
             Result.success(usrBytes)
         } catch (t: Throwable) {
-            CrashLogger.recordSetupCrash(context, 1, "Termux bootstrap", t)
             tempZip.delete()
             stagingDir.deleteRecursively()
+            if (t is CancellationException) throw t
+            CrashLogger.recordSetupCrash(context, 1, "Termux bootstrap", t)
             onTerminalLine("\u001B[1;31m[ERROR]\u001B[0m Bootstrap install failed: ${t::class.java.simpleName}: ${t.message}")
             Result.failure(t)
         }
