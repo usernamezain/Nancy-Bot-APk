@@ -23,28 +23,28 @@ jobs:
       - name: Set up Android SDK, NDK, and CMake
         run: |
           SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          mkdir -p "$SDK_DIR"
 
           SDK_MGR=""
           if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
             SDK_MGR="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
-          else
+          elif [ -d "$SDK_DIR/cmdline-tools" ]; then
             SDK_MGR="$(find "$SDK_DIR/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
           fi
 
           if [ -z "$SDK_MGR" ]; then
-            echo "Android cmdline-tools not found in $SDK_DIR — downloading commandlinetools..."
+            echo "Android cmdline-tools not found in $SDK_DIR — downloading to user-writable directory..."
+            SDK_DIR="${RUNNER_TEMP:-$HOME}/android-sdk"
+            mkdir -p "$SDK_DIR/cmdline-tools/latest"
             curl -fsSL -o /tmp/cmdline-tools.zip \
               https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
             mkdir -p /tmp/cmdline-extract
             unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-extract
-            mkdir -p "$SDK_DIR/cmdline-tools/latest"
             cp -rf /tmp/cmdline-extract/cmdline-tools/. "$SDK_DIR/cmdline-tools/latest/"
             rm -rf /tmp/cmdline-extract /tmp/cmdline-tools.zip
             SDK_MGR="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+            chmod +x "$SDK_MGR"
           fi
 
-          chmod +x "$SDK_MGR"
           echo "Using sdkmanager: $SDK_MGR"
 
           set +o pipefail
